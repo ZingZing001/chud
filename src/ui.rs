@@ -1,5 +1,5 @@
 use crate::chud::{self, Mood};
-use crate::session::{Agent, Session, Status};
+use crate::session::{Agent, Session, ShellView, Status};
 use crate::theme::p as pal;
 use crate::update::Update;
 use crate::usage::{local_minute, now_secs, Plan, Window};
@@ -361,7 +361,8 @@ fn panes(f: &mut Frame, app: &App, main: Rect, hits: &mut Hits) {
         let Some(i) = app.sessions.iter().position(|s| s.id == id) else { continue };
         let s = &app.sessions[i];
         let [head, term] = Layout::vertical([Constraint::Length(header_rows(s)), Constraint::Min(1)]).areas(rect);
-        session_header(f, s, i, &app.plan, head, split && i == app.sel, split, hits);
+        let repo = s.repo.as_ref().and_then(|r| app.repos.get(r));
+        session_header(f, s, i, &app.plan, repo, head, split && i == app.sel, split, hits);
         if split {
             // one click to take this session off screen; it keeps running in the sidebar
             let close = Rect::new(head.right().saturating_sub(3), head.y, 3.min(head.width), 1);
@@ -431,7 +432,8 @@ pub fn header_rows(s: &Session) -> u16 {
     if has_usage(s) { 2 } else { 1 }
 }
 
-fn session_header(f: &mut Frame, s: &Session, i: usize, plan: &Plan, area: Rect, focused: bool, split: bool, hits: &mut Hits) {
+#[allow(clippy::too_many_arguments)]
+fn session_header(f: &mut Frame, s: &Session, i: usize, plan: &Plan, repo: Option<&crate::git::Repo>, area: Rect, focused: bool, split: bool, hits: &mut Hits) {
     // in a split, a bar in the accent colour marks the pane your typing goes to
     let lead = || if focused { "▌".fg(pal().accent) } else { Span::raw(" ") };
     let mut spans = vec![lead(), icon(&s.agent)];
@@ -475,13 +477,18 @@ fn session_header(f: &mut Frame, s: &Session, i: usize, plan: &Plan, area: Rect,
                 _ => spans.push("5h —  after Claude's next reply".fg(pal().dim)),
             }
         }
+        // a shell that reports to chud: where it is and how its commands went, in place of a prompt
+        Agent::Shell | Agent::Other(_) if let Some(sh) = s.shell() => {
+            let used: usize = spans.iter().map(Span::width).sum();
+            spans.extend(shell_line(s, &sh, repo, (area.width as usize).saturating_sub(used + 1)));
+        }
         Agent::Profile(_) | Agent::Shell | Agent::Other(_) => {
             let program = match &s.agent {
                 Agent::Profile(i) => crate::agents::all()[*i].name.clone(),
                 Agent::Other(name) => name.clone(),
                 _ => s.argv[0].rsplit('/').next().unwrap_or("shell").to_string(),
             };
-            spans.push(format!("{program} · {}", s.cwd.display()).fg(pal().dim));
+            spans.push(format!("{program} · {}", s.here().display()).fg(pal().dim));
         }
     }
     // the chud sits at the right of both rows; the words stop short of it rather than under it
@@ -567,7 +574,9 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
                     if i == app.sel {
                         selected = Some(ri);
                     }
-                    (session_item(&app.sessions[i], num, headers, area.width.saturating_sub(1)), Hit::Session(i))
+                    let s = &app.sessions[i];
+                    let repo = s.repo.as_ref().and_then(|r| app.repos.get(r));
+                    (session_item(s, num, headers, area.width.saturating_sub(1), repo), Hit::Session(i))
                 }
             };
             // a base style, not List's highlight_style: that paints over the chud's pixel colours
@@ -632,7 +641,60 @@ fn group_header(app: &App, gi: usize) -> ListItem<'static> {
 
 /// Two lines, `width` cells wide: the agent's icon, its state and the name (clear of the … menu
 /// in the last two cells), then what it is doing, with how full its context is at the right.
-fn session_item(s: &Session, num: usize, headers: bool, width: u16) -> ListItem<'static> {
+/// A shell's header, Powerlevel10k's information without its prompt: the folder, the
+/// repository's branch and changes, the environment, and at the right edge how the last command
+/// went or how long this one has run. Worked out by chud, off the shell's time. Quiet, with
+/// colour only for a failure (impeccable, Operate: state colours, nothing decorative).
+fn shell_line(s: &Session, sh: &ShellView, repo: Option<&crate::git::Repo>, width: usize) -> Vec<Span<'static>> {
+    let mut left = vec![crate::shell::short_path(&s.here(), &crate::config::home()).fg(pal().bar_fg).bold()];
+    if let Some(r) = repo {
+        left.extend(["  ".into(), r.branch.clone().fg(pal().bar_fg)]);
+        // the marks people know from Powerlevel10k: ahead, behind, staged, changed, untracked
+        for (n, mark) in [(r.ahead, "⇡"), (r.behind, "⇣"), (r.staged, "+"), (r.changed, "!"), (r.untracked, "?")] {
+            if n > 0 {
+                left.push(format!(" {mark}{n}").fg(pal().dim));
+            }
+        }
+        if r.conflicted > 0 {
+            left.push(format!(" ~{} in conflict", r.conflicted).fg(pal().error));
+        }
+    }
+    for (kind, name) in [("py", &sh.venv), ("conda", &sh.conda)] {
+        if !name.is_empty() {
+            left.push(format!("  {kind} {name}").fg(pal().dim));
+        }
+    }
+    let right: Vec<Span<'static>> = match (sh.running, sh.last) {
+        // a command under a second is not worth a flicker
+        (Some(t), _) if t.elapsed() >= Duration::from_secs(1) => vec![format!("● running {}", crate::shell::took(t.elapsed())).fg(pal().bar_fg)],
+        (_, Some(run)) if run.failed() => vec![
+            format!("✕ exit {}", run.exit.unwrap_or_default()).fg(pal().error),
+            format!(" · {}", crate::shell::took(run.took)).fg(pal().dim),
+        ],
+        (_, Some(run)) if run.took >= Duration::from_secs(1) => vec![format!("✓ {}", crate::shell::took(run.took)).fg(pal().dim)],
+        _ => vec![],
+    };
+    let (l, r) = (left.iter().map(Span::width).sum::<usize>(), right.iter().map(Span::width).sum::<usize>());
+    if l + r + 2 <= width {
+        left.push(" ".repeat(width - l - r).into());
+        left.extend(right);
+    } else if !right.is_empty() {
+        left.extend([Span::raw("  ")].into_iter().chain(right)); // narrow: it follows, and may be cut
+    }
+    left
+}
+
+/// What a shell's row in the sidebar says under its name: the branch, and what is going on.
+fn shell_detail(sh: &ShellView, repo: Option<&crate::git::Repo>) -> String {
+    let state = match (sh.running, sh.last) {
+        (Some(_), _) => "running".to_string(),
+        (_, Some(run)) if run.failed() => format!("✕ exit {}", run.exit.unwrap_or_default()),
+        _ => String::new(),
+    };
+    [repo.map(|r| r.branch.clone()).unwrap_or_default(), state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
+fn session_item(s: &Session, num: usize, headers: bool, width: u16, repo: Option<&crate::git::Repo>) -> ListItem<'static> {
     let st = s.status();
     let pad = if headers { " " } else { "" };
     let mut first = vec![Span::raw(pad), icon(&s.agent), badge(st)];
@@ -642,8 +704,10 @@ fn session_item(s: &Session, num: usize, headers: bool, width: u16) -> ListItem<
     if s.unread {
         first.push(" •".fg(pal().bar_fg).bold());
     }
-    let detail = match (st, s.exit) {
-        (Status::Exited, Some(code)) => format!("exited {code}"),
+    let shell = s.shell().filter(|_| matches!(s.agent, Agent::Shell | Agent::Other(_)));
+    let detail = match (st, s.exit, shell) {
+        (Status::Exited, Some(code), _) => format!("exited {code}"),
+        (_, _, Some(sh)) => Some(shell_detail(&sh, repo)).filter(|d| !d.is_empty()).unwrap_or_else(|| label(st).into()),
         _ => Some(s.detail()).filter(|d| !d.is_empty()).unwrap_or_else(|| label(st).into()),
     };
     let detail = match s.working_since {

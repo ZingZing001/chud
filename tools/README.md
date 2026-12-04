@@ -11,6 +11,9 @@ Build first (`cargo build --release`); every script takes another binary to comp
   everything it passed over, in order: in a full-screen program that scrolls itself (the
   stand-in `fullscreen.py`, built like Claude Code's and Copilot's screens), both ways, and in a
   plain shell. Puts your clipboard back afterwards.
+- `python3 tools/shell.py` — shell integration with a real zsh: the header shows the folder,
+  the branch and a failure; a restart reopens the shell where it moved to; a long command's end
+  is a notification when you are elsewhere, and an agent run inside the shell is not.
 - `python3 tools/load.py [chud] [seconds]` — chud's CPU with twelve sessions printing hard.
   Run it on the build before and after a change to the drawing or the event loop.
 - `python3 tools/shot.py out.png [--light] [--size 110x42] [actions]` — a PNG of what chud draws,

@@ -10,7 +10,13 @@ from PIL import Image, ImageDraw, ImageFont
 from harness import Chud, Home, REPO
 
 args = sys.argv[1:]
-take = lambda flag, default: args.pop(args.index(flag) + 1) if flag in args and not args.remove(flag) else default
+def take(flag, default):
+    if flag not in args:
+        return default
+    i = args.index(flag)
+    del args[i]
+    return args.pop(i)
+
 binary = take("--chud", REPO + "/target/release/chud")
 cols, rows = map(int, take("--size", "150x42").split("x"))
 light = "--light" in args and not args.remove("--light")

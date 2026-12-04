@@ -24,6 +24,8 @@ It runs as a TUI inside any terminal, or as its own macOS app with bundled fonts
 | **Diff review** | See the repo's changed files, then commit or discard without leaving chud. |
 | **Copy and paste** | Drag over the terminal to select and copy; hold past the pane's edge and it keeps scrolling, in Claude and Copilot too. ⌘V pastes. `C-a y` copies the whole session view. |
 | **Updates itself** | Checks GitHub every half hour and whenever you open **About**, builds the new version in the background, and restarts into it at a click, sessions and all. |
+| **Shells that report in** | A zsh session tells chud where it is and how each command went, the way iTerm2's and Ghostty's shell integration do, without touching your dotfiles. Its header shows the folder, the branch and its changes (`main ⇡2 +1 !3 ?2`), the Python environment, and how the last command went (`✕ exit 1 · 12s`), so the prompt can stay small. A command that runs 10 seconds or more marks the session done and notifies you if you are elsewhere; a new terminal, a diff and a restart all open where the shell is now. |
+| **A zsh kit** | A zsh nobody has set up gets what people install Oh My Zsh and Powerlevel10k for: suggestions from history as you type, syntax colours, a shared 50,000-line history, a case-insensitive completion menu, ↑ searching for what you typed, and a short prompt that shrinks to `❯` once you press Enter. About 35 ms of startup. It stays out of the way of any prompt of your own. |
 | **Mouse-first UI** | Toolbar, `…` and right-click menus, drag and drop, resizable sidebar. Every action also has a keyboard shortcut. |
 | **Restore on restart** | Layout, groups, names and agent chats come back the next time you run `chud` — including a Claude or Copilot chat you started by hand in a terminal, which reopens in the folder it ran in. |
 | **A chud per session** | Every agent's header carries its own chud, as fat as its context is full, running on a treadmill while Claude compacts the conversation. Click it to pet it. The dashboard shows the full-size one. |
@@ -84,6 +86,14 @@ Gemini CLI, aider, opencode and amp are recognised out of the box. They get an i
 ```
 
 Status comes from the agent's own signals when it sends them, and otherwise from its activity: working while output flows after you press Enter, done once it goes quiet. Context bars and plan usage are Claude and Copilot only, because their logs have known formats.
+
+Shell integration is on for zsh sessions; it adds a few milliseconds to a shell's start and runs nothing per prompt. To change it:
+
+```json
+{ "shell_integration": false, "zsh_kit": false, "notify_after": 30 }
+```
+
+`shell_integration: false` turns it all off, `zsh_kit: false` keeps the header but not the kit, and `notify_after` is how many seconds a command runs before its end is news (10 by default).
 
 Environment overrides, handy for scripts: `CHUD_THEME=light|dark`, `CHUD_MASCOT=blocks|safe`, `CHUD_SETUP=skip`.
 
@@ -155,7 +165,8 @@ Where things live:
 | [`src/session.rs`](src/session.rs) | PTYs, agent detection and status parsing |
 | [`src/usage.rs`](src/usage.rs) | Token usage from agent logs, plan limits |
 | [`src/chud.rs`](src/chud.rs) | The pixel chud |
-| [`src/git.rs`](src/git.rs) | Diff review and commits |
+| [`src/git.rs`](src/git.rs) | Diff review, commits, the header's branch and changes |
+| [`src/shell.rs`](src/shell.rs), [`shell/zsh/`](shell/zsh/) | Shell integration and the zsh kit |
 | [`app/`](app/) | The macOS window ([iced](https://iced.rs) + [iced_term](https://github.com/Harzu/iced_term)), icon, fonts |
 | [`fixtures/`](fixtures/) | Raw terminal recordings of real Claude and Copilot sessions |
 
@@ -164,5 +175,7 @@ To redraw the app icon, run `python3 app/icon.py`.
 ## License
 
 No license has been chosen yet, so all rights are reserved for now. A `LICENSE` file will be added when that changes.
+
+The zsh kit bundles [zsh-autosuggestions](https://github.com/zsh-users/zsh-autosuggestions) 0.7.1 (MIT) and [zsh-syntax-highlighting](https://github.com/zsh-users/zsh-syntax-highlighting) 0.8.0 (BSD 3-Clause), unchanged, with their licences in [`shell/zsh/vendor/`](shell/zsh/vendor/).
 
 The bundled fonts, Fira Code Nerd Font and Noto Sans Symbols 2, are under the SIL Open Font License 1.1. See [`app/fonts/OFL-FiraCode.txt`](app/fonts/OFL-FiraCode.txt) and [`app/fonts/OFL-NotoSansSymbols2.txt`](app/fonts/OFL-NotoSansSymbols2.txt).

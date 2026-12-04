@@ -23,6 +23,8 @@ pub enum Event {
     Exited(usize),
     /// Copilot's monthly premium-request quota, fetched from GitHub in the background
     Copilot(Option<(usage::Window, u64)>),
+    /// a repository's branch and changes, looked at in the background (see git::watch)
+    Repo(PathBuf, Option<crate::git::Repo>),
     /// a newer chud was pulled and built, or the attempt failed
     Updated(crate::update::Update),
     /// the walkthrough's background checks: the warp plugin, then gh
@@ -143,6 +145,8 @@ pub struct Signals {
     pub agent_cwd: String,
     /// scrolls the program did itself, for a selection that runs past the edge (see `stitch`)
     pub scrolls: crate::stitch::ScrollWatch,
+    /// what a shell with chud's integration reports: its commands, folder and environment
+    pub shell: crate::shell::Shell,
     reply: Vec<u8>,
 }
 
@@ -173,6 +177,10 @@ impl vt100::Callbacks for Signals {
             [b"9", ..] => self.notify(Some(rest(1))),
             [b"777", b"notify", b"warp://cli-agent", ..] => self.warp(&rest(3)),
             [b"777", b"notify", _, ..] => self.notify(Some(rest(3))),
+            // shell integration (see shell.rs)
+            [b"133", kind, rest @ ..] => self.shell.mark(kind, rest),
+            [b"7", url, ..] => self.shell.report_cwd(url),
+            [b"6973", pair, ..] => self.shell.report_env(pair),
             _ => {}
         }
     }
@@ -322,6 +330,13 @@ pub struct Session {
     fg_script: Option<Agent>,
     /// a process in front (pid, program) whose command line named no agent: a plain shell
     plain: Option<(i32, String)>,
+    /// the repository the session's folder is in, as last looked up (see `follow_shell`)
+    pub repo: Option<PathBuf>,
+    /// the folder the shell last reported, to notice it moving
+    shell_cwd: Option<PathBuf>,
+    /// an agent came to the front during the shell's current command: its end is the agent's
+    /// news, which the agent told already
+    agent_ran: bool,
     /// the chat named on the command line of the process in front, by its pid (see `typed_chat`)
     typed: Option<(i32, Option<String>)>,
     /// when you last petted it, for the few seconds it looks pleased about it
@@ -337,6 +352,25 @@ pub struct Session {
     writer: Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+/// What a shell with chud's integration has said, for drawing it.
+pub struct ShellView {
+    pub running: Option<Instant>,
+    pub last: Option<crate::shell::Run>,
+    pub venv: String,
+    pub conda: String,
+}
+
+/// What changed in a shell since the last look (see `Session::follow_shell`).
+#[derive(Debug, Default)]
+pub struct ShellNews {
+    /// it is in a different folder
+    pub moved: bool,
+    /// a command finished: the repository may have changed
+    pub finished: bool,
+    /// its status changed
+    pub changed: bool,
 }
 
 impl Session {
@@ -359,6 +393,8 @@ impl Session {
             run.extend(["--session-id".to_string(), sid.clone()]);
         }
 
+        // what a zsh needs to report to chud, judged by the program, not the wrapper below
+        let shell_env = crate::shell::env_for(&run);
         // a delayed start waits inside the session itself (a shell that sleeps, then becomes the
         // program), so the session exists from the first moment: in the sidebar, in the layout
         // and in what gets saved
@@ -399,6 +435,9 @@ impl Session {
             for (k, v) in &agents::all()[i].env {
                 cmd.env(k, v);
             }
+        }
+        for (k, v) in shell_env {
+            cmd.env(k, v);
         }
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
@@ -445,6 +484,7 @@ impl Session {
         };
         std::thread::Builder::new().name(READER.into()).spawn(read)?;
 
+        let repo = crate::git::find_root(&cwd);
         Ok(Self {
             id,
             argv,
@@ -471,6 +511,9 @@ impl Session {
             heard: Instant::now(),
             typed: None,
             plain: None,
+            repo,
+            shell_cwd: None,
+            agent_ran: false,
             fg_script: None,
             petted: None,
             asked,
@@ -610,7 +653,74 @@ impl Session {
     }
 
     pub fn folder(&self) -> String {
-        base(&self.cwd)
+        base(&self.here())
+    }
+
+    /// Where the session is now: where its shell says it is, else where it started.
+    pub fn here(&self) -> PathBuf {
+        self.parser.lock().callbacks().shell.cwd.clone().unwrap_or_else(|| self.cwd.clone())
+    }
+
+    /// A shell with chud's integration: what it last ran, what it runs now, the environment.
+    pub fn shell(&self) -> Option<ShellView> {
+        let p = self.parser.lock();
+        let sh = &p.callbacks().shell;
+        sh.integrated.then(|| ShellView { running: sh.running, last: sh.last, venv: sh.venv.clone(), conda: sh.conda.clone() })
+    }
+
+    /// A shell command is running.
+    pub fn shell_running(&self) -> bool {
+        self.exit.is_none() && self.parser.lock().callbacks().shell.running.is_some()
+    }
+
+    /// What the shell reported since the last look. A plain shell's status comes from it:
+    /// working once a command has run a second, done when one that ran `long` or more
+    /// finishes (that is news: the session is marked, and you are told if you're elsewhere),
+    /// idle again after a quick one. An agent in front reports its own status, and its end is
+    /// the agent's news, not the shell's.
+    pub fn follow_shell(&mut self, long: Duration) -> ShellNews {
+        let parser = self.parser.clone();
+        let mut p = parser.lock();
+        let sig = p.callbacks_mut();
+        let finished = std::mem::take(&mut sig.shell.finished);
+        let cwd = sig.shell.cwd.clone();
+        let mut news = ShellNews { moved: cwd.is_some() && cwd != self.shell_cwd, finished: !finished.is_empty(), changed: false };
+        if news.moved || news.finished {
+            // a command can make the folder a repository (git init, git clone .) without moving
+            self.repo = crate::git::find_root(cwd.as_deref().unwrap_or(&self.cwd));
+            self.shell_cwd = cwd;
+        }
+        if self.exit.is_some() || !sig.shell.integrated {
+            return news;
+        }
+        if !matches!(self.agent, Agent::Shell | Agent::Other(_)) {
+            self.agent_ran |= sig.shell.running.is_some();
+            return news;
+        }
+        for run in finished {
+            if std::mem::take(&mut self.agent_ran) {
+                continue;
+            }
+            let next = match run.took >= long {
+                true => {
+                    let took = crate::shell::took(run.took);
+                    sig.summary = match run.exit {
+                        Some(0) => format!("finished in {took}"),
+                        Some(code) => format!("failed with exit {code} after {took}"),
+                        None => format!("ended after {took}"),
+                    };
+                    Status::Done
+                }
+                false => Status::Idle,
+            };
+            news.changed |= std::mem::replace(&mut sig.status, next) != next;
+        }
+        let long_running = sig.shell.running.is_some_and(|t| t.elapsed() >= Duration::from_secs(1));
+        if long_running && matches!(sig.status, Status::Idle | Status::Done) {
+            (sig.status, news.changed) = (Status::Working, true);
+            sig.summary = "running".into();
+        }
+        news
     }
 
     /// Last prompt / response / permission request, on one line.

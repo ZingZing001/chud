@@ -6,6 +6,7 @@ mod layout;
 mod update;
 mod session;
 mod setup;
+mod shell;
 mod stitch;
 mod theme;
 mod ui;
@@ -374,7 +375,16 @@ fn resume_argv(argv: &[String], sid: &str, saved: bool) -> Vec<String> {
 fn resume_in_shell(argv: &[String], agent: &str, sid: &str) -> Option<Vec<String>> {
     let shell = argv.first().filter(|p| session::agent_of(p) == Agent::Shell && !cfg!(windows))?;
     let words = resume_words(agent, sid)?;
-    Some(vec![shell.clone(), "-ic".into(), format!("{}; exec {shell}", words.join(" "))])
+    Some(vec![shell.clone(), "-ic".into(), format!("{}; {}", words.join(" "), take_over(shell))])
+}
+
+/// What the shell running a resumed chat turns into once you quit the agent: the shell, started
+/// through chud's integration again as the first one was (see shell.rs).
+fn take_over(shell: &str) -> String {
+    match shell::is_zsh(shell) {
+        true => format!(r#"[[ -n $CHUD_SHELL ]] && export CHUD_ZDOTDIR="$ZDOTDIR" ZDOTDIR="$CHUD_SHELL"; exec {shell}"#),
+        false => format!("exec {shell}"),
+    }
 }
 
 /// How each agent reopens a chat: claude and copilot take a flag, codex a subcommand. None for
@@ -563,6 +573,11 @@ struct App {
     drop: Option<(usize, layout::Zone)>,
     last_usage: Instant,
     plan: usage::Plan,
+    /// repositories the sessions are in, as last looked at in the background (see git::watch)
+    repos: std::collections::HashMap<PathBuf, git::Repo>,
+    /// asks the background git for a repository; when each was last asked
+    git: Option<mpsc::Sender<PathBuf>>,
+    git_asked: std::collections::HashMap<PathBuf, Instant>,
     tx: mpsc::Sender<Event>,
 }
 
@@ -644,6 +659,7 @@ fn run(term: &mut Term) -> Result<bool> {
     let cfg = config::load();
     usage::prune_contexts();
     agents::init(&cfg); // before any session is classified
+    shell::init(&cfg); // before any session starts
     let var = |k| std::env::var(k).ok();
     let mascot = config::setting(&cfg, "mascot", "CHUD_MASCOT");
     chud::set_safe(!ui::block_glyphs(var("TERM_PROGRAM").as_deref(), mascot.as_deref()));
@@ -673,6 +689,10 @@ fn run(term: &mut Term) -> Result<bool> {
     }
     app.refresh_plan();
     update::watch(app.tx.clone());
+    app.git = Some(git::watch(app.tx.clone()));
+    for i in 0..app.sessions.len() {
+        app.ask_repo(i);
+    }
 
     let mut hits = vec![];
     term.draw(|f| hits = ui::draw(f, &app))?;
@@ -689,6 +709,7 @@ fn run(term: &mut Term) -> Result<bool> {
                     || s.compacting()
                     || s.petted()
                     || s.probe_due()
+                    || s.shell_running()
             });
         let scrolling = app.past_edge() != 0;
         let wait = match (scrolling, ticking) {
@@ -784,6 +805,9 @@ impl App {
             drop: None,
             last_usage: Instant::now(),
             plan: usage::Plan::default(),
+            repos: Default::default(),
+            git: None,
+            git_asked: Default::default(),
             tx,
         }
     }
@@ -798,9 +822,10 @@ impl App {
                     self.sessions[i].on_output();
                     // the screen first: it can say the agent is waiting, which check_status reports
                     let shown = self.sessions[i].check_screen();
+                    let shell = self.follow_shell(i);
                     let status = self.check_status(i); // a turn ending re-reads which chat it is
                     self.save_chat(i);
-                    agent || status || shown || (i == self.sel && self.diff.is_none() && !self.dash)
+                    agent || shell || status || shown || (i == self.sel && self.diff.is_none() && !self.dash)
                 }
                 None => false,
             },
@@ -813,6 +838,13 @@ impl App {
             }
             Event::Input(e) => {
                 self.input(e);
+                true
+            }
+            Event::Repo(root, repo) => {
+                match repo {
+                    Some(repo) => self.repos.insert(root, repo),
+                    None => self.repos.remove(&root), // gone, or too big to look at in time
+                };
                 true
             }
             Event::Copilot(quota) => {
@@ -853,6 +885,8 @@ impl App {
         }
         if matches!(st, Status::NeedsInput | Status::Done) {
             s.refresh_usage();
+            self.ask_repo(i);
+            let s = &mut self.sessions[i];
             if attention {
                 s.unread = true;
                 notify(&format!("{} · {}", s.label(), ui::label(st)), &s.detail());
@@ -863,6 +897,30 @@ impl App {
             self.refresh_plan();
         }
         true
+    }
+
+    /// What session `i`'s shell reported: a command ending or the folder changing means a fresh
+    /// look at its repository; its status may have moved on. True when something shows.
+    fn follow_shell(&mut self, i: usize) -> bool {
+        let news = self.sessions[i].follow_shell(shell::notify_after());
+        if news.moved || news.finished {
+            self.ask_repo(i);
+        }
+        if news.moved {
+            self.save(); // a restart reopens the shell where it is now
+        }
+        news.moved || news.finished || news.changed
+    }
+
+    /// Asks the background git to look at session `i`'s repository again, at most once a second
+    /// per repository: a burst of commands is one look.
+    fn ask_repo(&mut self, i: usize) {
+        let (Some(root), Some(git)) = (self.sessions.get(i).and_then(|s| s.repo.clone()), &self.git) else { return };
+        if self.git_asked.get(&root).is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.git_asked.insert(root.clone(), Instant::now());
+        let _ = git.send(root);
     }
 
     /// What is in front of session `i` and which chat it has open. A new agent's usage is
@@ -892,6 +950,9 @@ impl App {
     fn tick(&mut self) {
         // agents that report nothing themselves: gone quiet after working means done
         for i in 0..self.sessions.len() {
+            if self.follow_shell(i) {
+                self.check_status(i);
+            }
             if self.sessions[i].probe_due() && self.look_at(i) {
                 self.check_status(i);
             }
@@ -902,6 +963,14 @@ impl App {
             // while, and may fall inside the check's own quiet window, so look again here
             if self.sessions[i].check_screen() {
                 self.check_status(i);
+            }
+        }
+        // files change under a repository without any shell saying so (an agent, an editor)
+        let shown: Vec<usize> = self.layout.leaves().iter().filter_map(|id| self.sessions.iter().position(|s| s.id == *id)).collect();
+        for i in shown {
+            let stale = self.sessions[i].repo.as_ref().is_some_and(|r| self.git_asked.get(r).is_none_or(|t| t.elapsed() > Duration::from_secs(10)));
+            if stale {
+                self.ask_repo(i);
             }
         }
         let every = if self.dash { 2 } else { 3 };
@@ -1287,7 +1356,7 @@ impl App {
 
     /// A new zsh in group `gi`, in the selected session's folder (like a terminal's new tab).
     fn new_terminal(&mut self, gi: usize) {
-        let cwd = self.sessions.get(self.sel).map(|s| s.cwd.clone());
+        let cwd = self.sessions.get(self.sel).map(Session::here);
         let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let group = self.groups.get(gi).map_or(0, |g| g.id);
         if let Some(i) = self.spawn(vec![DEFAULT_CMD.into()], cwd, group) {
@@ -1351,7 +1420,7 @@ impl App {
     /// Splits the focused pane with a new terminal in the new half, as tmux does.
     fn split_new(&mut self, dir: layout::Dir) {
         let Some(at) = self.focused_pane_fits(dir) else { return };
-        let (cwd, group) = (self.sessions[self.sel].cwd.clone(), self.sessions[self.sel].group);
+        let (cwd, group) = (self.sessions[self.sel].here(), self.sessions[self.sel].group);
         if let Some(i) = self.spawn(vec![DEFAULT_CMD.into()], cwd, group) {
             self.layout.split(at, dir, self.sessions[i].id);
             self.select(i); // already on screen, so this only moves the focus
@@ -1619,7 +1688,9 @@ impl App {
                 });
                 // a shell back at its prompt keeps the id of the chat it ran; that one is closed
                 let sid = if s.agent == Agent::Shell { String::new() } else { s.agent_sid() };
-                json!({ "argv": s.argv, "cwd": s.cwd, "name": s.name, "group": s.group,
+                // a shell reopens in the folder it is in now; an agent where it was started
+                let cwd = if matches!(s.agent, Agent::Shell) { s.here() } else { s.cwd.clone() };
+                json!({ "argv": s.argv, "cwd": cwd, "name": s.name, "group": s.group,
                         "sid": sid, "worked": s.worked().as_secs(), "resume": resume })
             })
             .collect();
@@ -1697,7 +1768,8 @@ impl App {
     fn open_diff(&mut self) {
         let Some(s) = self.sessions.get(self.sel) else { return };
         // outside a repo the view opens anyway and says so (Diff::load)
-        let root = git::root(&s.cwd).unwrap_or_else(|_| s.cwd.clone());
+        let here = s.here();
+        let root = git::root(&here).unwrap_or(here);
         self.dash = false;
         self.diff = Some(Diff { root, files: vec![], sel: 0, text: String::new(), scroll: 0 });
         self.refresh_diff();
@@ -2593,12 +2665,12 @@ mod tests {
         let at = |k: usize| p[k].as_ref().unwrap();
         assert_eq!((words(&at(0).run).as_str(), at(0).group, at(0).name.as_deref(), at(0).worked), ("claude --resume c1", 2, Some("api"), 90));
         assert_eq!(at(0).argv, ["claude"], "what it was started as is kept, so the next save still knows");
-        assert_eq!((words(&at(1).run).as_str(), at(1).cwd.to_str()), ("zsh -ic claude --resume c2; exec zsh", Some("/b/repo")));
+        assert_eq!((words(&at(1).run).as_str(), at(1).cwd.to_str()), (format!("zsh -ic claude --resume c2; {}", take_over("zsh")).as_str(), Some("/b/repo")));
         assert_eq!(at(1).chat, Some((Agent::Claude, "c2".into(), PathBuf::from("/b/repo"))));
-        assert_eq!(words(&at(2).run), "zsh -ic copilot --resume p1; exec zsh");
+        assert_eq!(words(&at(2).run), format!("zsh -ic copilot --resume p1; {}", take_over("zsh")));
         assert_eq!(words(&at(3).run), "/opt/bin/codex resume x1");
         assert_eq!((words(&at(4).run).as_str(), at(4).group, &at(4).chat), ("zsh", 0, &None), "a group that is gone means ungrouped");
-        assert_eq!((words(&at(5).run).as_str(), at(5).cwd.to_str()), ("zsh -ic claude --resume old-chat; exec zsh", Some("/from/transcript")));
+        assert_eq!((words(&at(5).run).as_str(), at(5).cwd.to_str()), (format!("zsh -ic claude --resume old-chat; {}", take_over("zsh")).as_str(), Some("/from/transcript")));
         assert!(p[6].is_none() && p.len() == 7);
     }
 
@@ -2608,7 +2680,7 @@ mod tests {
         let v = saved(json!([typed("same"), typed("same"), typed("gone"), { "argv": ["claude"], "cwd": "/a", "sid": "same" }]));
         let p = plan(&v, &["gone"]);
         let at = |k: usize| p[k].as_ref().unwrap();
-        assert_eq!((words(&at(0).run).as_str(), at(0).double), ("zsh -ic claude --resume same; exec zsh", false));
+        assert_eq!((words(&at(0).run).as_str(), at(0).double), (format!("zsh -ic claude --resume same; {}", take_over("zsh")).as_str(), false));
         // the second session on that chat starts fresh where it was, and says so
         assert_eq!((words(&at(1).run).as_str(), at(1).cwd.to_str(), at(1).double, &at(1).chat), ("zsh", Some("/home"), true, &None));
         // a chat whose transcript is gone is not resumed: the agent would refuse and exit
@@ -2705,7 +2777,7 @@ mod tests {
         let id = "b8d81aaf-7db2-43f9-9cae-3d2211082fb9";
         assert_eq!(
             resume_in_shell(&zsh, "claude", id),
-            Some(vec!["zsh".into(), "-ic".into(), format!("claude --resume {id}; exec zsh")])
+            Some(vec!["zsh".into(), "-ic".into(), format!("claude --resume {id}; {}", take_over("zsh"))])
         );
         assert!(resume_in_shell(&zsh, "copilot", id).is_some());
         assert_eq!(resume_in_shell(&["claude".to_string()], "claude", id), None, "agents resume their own way");
@@ -2715,7 +2787,7 @@ mod tests {
         // codex reopens a chat with a subcommand, not a flag
         assert_eq!(
             resume_in_shell(&zsh, "codex", id),
-            Some(vec!["zsh".into(), "-ic".into(), format!("codex resume {id}; exec zsh")])
+            Some(vec!["zsh".into(), "-ic".into(), format!("codex resume {id}; {}", take_over("zsh"))])
         );
         assert_eq!(resume_words("codex", id), Some(vec!["codex".into(), "resume".into(), id.into()]));
         assert_eq!(resume_words("claude", id), Some(vec!["claude".into(), "--resume".into(), id.into()]));

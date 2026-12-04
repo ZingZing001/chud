@@ -30,7 +30,7 @@ check("a chat opened by typing `claude --resume` is saved", bool(saved) and save
 for attempt in (1, 2):
     c = Chud(binary, home)
     c.pump(5)
-    check(f"restart {attempt} reopens it", shells(c) == ["zsh -ic claude --resume chat-one; exec zsh"], shells(c))
+    check(f"restart {attempt} reopens it", [s.split(";")[0] for s in shells(c)] == ["zsh -ic claude --resume chat-one"], shells(c))
     c.kill()
 
 # 2. a second chud leaves the first one's sessions and saved state alone
@@ -53,7 +53,9 @@ entry = lambda: {"argv": ["zsh"], "cwd": home.dir, "group": 0, "sid": "", "worke
 home.state({"side": 34, "groups": [{"id": 0, "name": "all", "collapsed": False}], "sessions": [entry(), entry()], "layout": 0})
 c = Chud(binary, home)
 c.pump(6)
-check("a chat saved twice is resumed once", sorted(shells(c)) == ["zsh", "zsh -ic claude --resume chat-two; exec zsh"], shells(c))
+# the shell that takes over afterwards starts through chud's integration again: only the start matters
+started = sorted(s.split(";")[0] for s in shells(c))
+check("a chat saved twice is resumed once", started == ["zsh", "zsh -ic claude --resume chat-two"], shells(c))
 c.kill()
 
 # 4. quitting the agent means it stays quit
