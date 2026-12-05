@@ -136,10 +136,14 @@ impl Prompt {
 /// What the review shows: one turn of a session's, or everything uncommitted in a repository.
 enum Scope {
     Live,
-    Turn { session: usize, turn: session::Turn },
+    Turn { turn: session::Turn },
 }
 
+/// A review, shown in its session's own pane in place of the terminal, under the session's
+/// header: whose changes they are is never in doubt, and the other panes carry on beside it.
 struct Diff {
+    /// the session it belongs to, by id
+    session: usize,
     root: PathBuf,
     scope: Scope,
     files: Vec<git::Change>,
@@ -151,12 +155,12 @@ struct Diff {
 }
 
 impl Diff {
-    fn new(root: PathBuf, scope: Scope) -> Diff {
+    fn new(session: usize, root: PathBuf, scope: Scope) -> Diff {
         let files = match &scope {
-            Scope::Turn { turn, .. } => turn.changes.clone(),
+            Scope::Turn { turn } => turn.changes.clone(),
             Scope::Live => git::changes(&root),
         };
-        let mut d = Diff { root, scope, files, sel: 0, lines: vec![], scroll: 0, editors: editor::all() };
+        let mut d = Diff { session, root, scope, files, sel: 0, lines: vec![], scroll: 0, editors: editor::all() };
         d.load();
         d
     }
@@ -243,6 +247,8 @@ enum Hit {
     DiffAct(DiffAct),
     /// a row of the diff: a click opens the editor at its line
     DiffLine(usize),
+    /// the pane a review is shown in (session index): a click there is a click in that session
+    ReviewPane(usize),
     /// a session's "+42 −7 · 3 files": opens what its last turn changed
     Review(usize),
     Card(usize),
@@ -1171,7 +1177,7 @@ impl App {
             self.prefix = true;
             return;
         }
-        if self.diff.is_some() {
+        if self.in_review() {
             return self.diff_key(k);
         }
         if self.dash {
@@ -1297,7 +1303,7 @@ impl App {
                     self.refresh_usage();
                 }
             }
-            Tool::Diff if self.diff.is_some() => self.diff = None,
+            Tool::Diff if self.in_review() => self.diff = None, // another pane's review stays: this opens yours
             Tool::Diff => self.open_diff(),
             Tool::Help => self.help = true,
             Tool::About => {
@@ -1870,7 +1876,7 @@ impl App {
         let here = s.here();
         let root = git::root(&here).unwrap_or(here);
         self.dash = false;
-        self.diff = Some(Diff::new(root, Scope::Live));
+        self.diff = Some(Diff::new(s.id, root, Scope::Live));
     }
 
     /// What turn `turn` of session `i` changed.
@@ -1878,7 +1884,7 @@ impl App {
         let Some(s) = self.sessions.get(i) else { return };
         let Some(t) = s.turns.iter().find(|t| t.id == turn) else { return };
         self.dash = false;
-        self.diff = Some(Diff::new(t.root.clone(), Scope::Turn { session: s.id, turn: t.clone() }));
+        self.diff = Some(Diff::new(s.id, t.root.clone(), Scope::Turn { turn: t.clone() }));
     }
 
     /// A live review follows the working tree; a turn's never changes.
@@ -1890,13 +1896,28 @@ impl App {
         }
     }
 
+    /// The review's session becomes the one you're working in: a click on its buttons or rows
+    /// is a click in its pane.
+    fn focus_review(&mut self) {
+        let at = self.diff.as_ref().and_then(|d| self.sessions.iter().position(|s| s.id == d.session));
+        if let Some(i) = at.filter(|&i| i != self.sel) {
+            self.select(i);
+        }
+    }
+
+    /// The review belongs to the session you're in, so keys go to it.
+    fn in_review(&self) -> bool {
+        self.diff.as_ref().is_some_and(|d| self.sessions.get(self.sel).is_some_and(|s| s.id == d.session))
+    }
+
     fn diff_act(&mut self, act: DiffAct) {
+        self.focus_review();
         let Some(d) = &self.diff else { return };
         let live = matches!(d.scope, Scope::Live);
         let has_files = !d.files.is_empty();
         // the turn shown, as (session index, its place among the session's turns)
         let place = match &d.scope {
-            Scope::Turn { session, turn } => self.sessions.iter().position(|s| s.id == *session).and_then(|i| Some((i, self.sessions[i].turns.iter().position(|t| t.id == turn.id)?))),
+            Scope::Turn { turn } => self.sessions.iter().position(|s| s.id == d.session).and_then(|i| Some((i, self.sessions[i].turns.iter().position(|t| t.id == turn.id)?))),
             Scope::Live => None,
         };
         match act {
@@ -1943,8 +1964,9 @@ impl App {
         // ponytail: a turn's line numbers are the file's as the turn ended; edits since then
         // can move them. Exact for the latest turn, which is the one people open.
         let (file, path) = (d.root.join(&c.path), c.path.clone());
-        self.flash = Some(match ed.open(&file, line) {
-            Ok(()) => format!(" opened {path}:{line} in {} ", ed.name),
+        let project = d.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.flash = Some(match ed.open(&d.root, &file, line) {
+            Ok(()) => format!(" opened {path}:{line} in {}, in the {project} project ", ed.name),
             Err(e) => format!(" {e} "),
         });
         self.editor = Some(ed);
@@ -2064,11 +2086,12 @@ impl App {
                         let last = ui::card_rows(self.sessions.len(), area).saturating_sub(1);
                         self.dash_scroll = if up { self.dash_scroll.saturating_sub(1) } else { (self.dash_scroll + 1).min(last) }
                     }
-                    _ => {
+                    Some(Hit::ReviewPane(_) | Hit::DiffLine(_) | Hit::DiffFile(_)) => {
                         if let Some(d) = &mut self.diff {
                             d.scroll = if up { d.scroll.saturating_sub(3) } else { d.scroll.saturating_add(3) };
                         }
                     }
+                    _ => {}
                 }
             }
             _ => {
@@ -2263,13 +2286,16 @@ impl App {
                 self.menu = at(items);
             }
             Some(Hit::DiffFile(k)) => {
+                self.focus_review();
                 if let Some(d) = &mut self.diff {
                     d.sel = k;
                     d.load();
                 }
             }
             Some(Hit::DiffAct(a)) => self.diff_act(a),
+            Some(Hit::ReviewPane(_)) => self.focus_review(),
             Some(Hit::DiffLine(k)) => {
+                self.focus_review();
                 let line = self.diff.as_ref().and_then(|d| d.lines.get(k)?.at);
                 if line.is_some() {
                     self.open_change(None, line);

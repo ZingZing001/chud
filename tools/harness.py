@@ -1,6 +1,6 @@
 """Shared by the scripts here: runs a chud binary in a pty with a throwaway HOME, and builds
 stand-in agents, so nothing touches your real ~/.config/chud, your chats or your quota."""
-import fcntl, json, os, pty, select, signal, struct, subprocess, tempfile, termios, time
+import re, fcntl, json, os, pty, select, signal, struct, subprocess, tempfile, termios, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -31,6 +31,56 @@ int main(int argc, char **argv) {
     for (;;) pause();
 }
 '''
+
+
+class Screen:
+    """What chud's drawing leaves on screen, as text: enough of a terminal for what chud sends
+    (cursor moves, text, clears), so a check can read whole phrases even where chud redrew only
+    the cells that changed."""
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self.x = self.y = 0
+        self.rest = b""
+
+    def feed(self, data):
+        data = self.rest + data
+        i, n = 0, len(data)
+        while i < n:
+            b = data[i]
+            if b == 0x1B:
+                m = re.match(rb"\x1b\[([0-9;?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][0-9A-B]|\x1b[0-9=>78DEHMc]", data[i:])
+                if not m:
+                    break  # the rest of it comes with the next read
+                if m.group(3) == b"H" or m.group(3) == b"f":
+                    parts = [int(p or 1) for p in m.group(1).decode().split(";")] if m.group(1) else [1, 1]
+                    self.y, self.x = min(parts[0], self.rows) - 1, min(parts[1] if len(parts) > 1 else 1, self.cols) - 1
+                elif m.group(3) == b"J" and m.group(1) in (b"2", b"3"):
+                    self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                elif m.group(3) == b"K":
+                    self.grid[self.y][self.x:] = [" "] * (self.cols - self.x)
+                i += m.end()
+                continue
+            if b == 0x0D:
+                self.x, i = 0, i + 1
+                continue
+            if b == 0x0A:
+                self.y, i = min(self.y + 1, self.rows - 1), i + 1
+                continue
+            width = 1 if b < 0x80 else 2 if b >= 0xF0 or b < 0xE0 else 3
+            width = 4 if b >= 0xF0 else width
+            if i + width > n:
+                break
+            ch = data[i:i + width].decode(errors="replace")
+            if 0 <= self.y < self.rows and 0 <= self.x < self.cols and ch.isprintable():
+                self.grid[self.y][self.x] = ch
+                self.x += 1
+            i += width
+        self.rest = data[i:]
+
+    def text(self):
+        return "\n".join("".join(row) for row in self.grid)
 
 
 class Home:

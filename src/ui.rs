@@ -183,9 +183,7 @@ pub fn draw(f: &mut Frame, app: &App) -> Hits {
     let [side, main] = Layout::horizontal([Constraint::Length(app.side), Constraint::Min(1)]).areas(body);
     toolbar(f, app, top, &mut hits);
     sidebar(f, app, side, &mut hits);
-    if let Some(d) = &app.diff {
-        diff(f, app, d, main, &mut hits);
-    } else if app.dash {
+    if app.dash {
         dashboard(f, app, main, &mut hits);
     } else if !app.sessions.is_empty() {
         panes(f, app, main, &mut hits);
@@ -368,6 +366,12 @@ fn panes(f: &mut Frame, app: &App, main: Rect, hits: &mut Hits) {
             let close = Rect::new(head.right().saturating_sub(3), head.y, 3.min(head.width), 1);
             f.render_widget(Line::from(" ✕ ").fg(pal().dim).bg(pal().bar_bg), close);
             hits.push((close, Hit::ClosePane(i)));
+        }
+        // the session's review, in its own pane, under its own header
+        if let Some(d) = app.diff.as_ref().filter(|d| d.session == s.id) {
+            hits.push((term, Hit::ReviewPane(i)));
+            diff(f, app, d, term, hits);
+            continue;
         }
         let p = s.parser.lock();
         let screen = p.screen();
@@ -978,11 +982,13 @@ fn stat_chip(st: crate::git::Stat) -> Vec<Span<'static>> {
 fn diff(f: &mut Frame, app: &App, d: &Diff, area: Rect, hits: &mut Hits) {
     let [actions, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
     // where the shown turn sits among its session's, for Earlier and Later
+    let owner = app.sessions.iter().find(|s| s.id == d.session);
     let place = match &d.scope {
-        Scope::Turn { session, turn } => app.sessions.iter().find(|s| s.id == *session).and_then(|s| Some((s.turns.iter().position(|t| t.id == turn.id)?, s.turns.len()))),
+        Scope::Turn { turn } => owner.and_then(|s| Some((s.turns.iter().position(|t| t.id == turn.id)?, s.turns.len()))),
         Scope::Live => None,
     };
-    let mut buttons: Vec<(String, Option<DiffAct>)> = d.editors.iter().take(3).enumerate().map(|(k, e)| (format!(" Open in {} ", e.name), Some(DiffAct::Open(k)))).collect();
+    // "Open in" once, then a button per editor: a pane half the window wide keeps them all
+    let mut buttons: Vec<(String, Option<DiffAct>)> = d.editors.iter().take(3).enumerate().map(|(k, e)| (format!(" {} ", e.name), Some(DiffAct::Open(k)))).collect();
     match (&d.scope, place) {
         (Scope::Turn { .. }, Some((k, n))) => {
             // greyed out, not hidden, at either end: the row keeps its shape (impeccable: states)
@@ -993,7 +999,7 @@ fn diff(f: &mut Frame, app: &App, d: &Diff, area: Rect, hits: &mut Hits) {
         (Scope::Turn { .. }, None) => buttons.push((" All uncommitted ".into(), Some(DiffAct::Live))),
         (Scope::Live, _) => {
             buttons.extend([(" Commit all ".into(), Some(DiffAct::Commit)), (" Discard file ".into(), Some(DiffAct::Discard)), (" Refresh ".into(), Some(DiffAct::Refresh))]);
-            if app.sessions.get(app.sel).and_then(|s| s.last_turn()).is_some() {
+            if owner.and_then(|s| s.last_turn()).is_some() {
                 buttons.push((" Last turn ".into(), Some(DiffAct::LastTurn)));
             }
         }
@@ -1003,8 +1009,9 @@ fn diff(f: &mut Frame, app: &App, d: &Diff, area: Rect, hits: &mut Hits) {
     let close_x = actions.right().saturating_sub(close.len() as u16 + 1);
     hits.push((Rect::new(close_x, actions.y, close.len() as u16, 1), Hit::DiffAct(DiffAct::Close)));
     f.render_widget(Span::from(close).fg(pal().bar_fg).bg(pal().button_bg), Rect::new(close_x, actions.y, close.len() as u16, 1));
-    let mut spans = vec![Span::raw(" ")];
-    let mut x = actions.x + 1;
+    let lead = if d.editors.is_empty() { " " } else { " Open in " };
+    let mut spans = vec![lead.fg(pal().dim)];
+    let mut x = actions.x + lead.len() as u16;
     for (text, act) in buttons {
         let w = text.chars().count() as u16;
         if x + w + 1 > close_x {
@@ -1037,14 +1044,14 @@ fn diff(f: &mut Frame, app: &App, d: &Diff, area: Rect, hits: &mut Hits) {
         })
         .collect();
     let mut state = ListState::default().with_selected(Some(d.sel));
-    // the session is the one selected in the sidebar, so the title needn't name it
+    // the session's header just above says whose turn it is and what it changed
     let title = match (&d.scope, place) {
-        (Scope::Turn { turn, .. }, Some((k, n))) => format!(" turn {} of {n} · {} ", k + 1, stat_text(turn.stat)),
-        (Scope::Turn { turn, .. }, None) => format!(" {} ", stat_text(turn.stat)),
-        (Scope::Live, _) => format!(" {} uncommitted · {} ", d.files.len(), d.root.display()),
+        (Scope::Turn { .. }, Some((k, n))) => format!(" turn {} of {n} ", k + 1),
+        (Scope::Turn { turn }, None) => format!(" {} ", stat_text(turn.stat)),
+        (Scope::Live, _) => format!(" {} uncommitted ", d.files.len()),
     };
     let mut block = Block::new().borders(Borders::RIGHT).title(title);
-    if let Scope::Turn { turn, .. } = &d.scope
+    if let Scope::Turn { turn } = &d.scope
         && turn.shared
     {
         block = block.title_bottom(" another session worked here too ".fg(pal().accent));
@@ -1096,7 +1103,7 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
             " drop onto a pane to open it there, or onto a session or group to move it "
         }
         Some(Drag { from: Hit::Edge, .. }) => " drag to resize the sidebar ",
-        _ if app.diff.is_some() => {
+        _ if app.diff.as_ref().is_some_and(|d| app.sessions.get(app.sel).is_some_and(|s| s.id == d.session)) => {
             let ed = app.editor.as_ref().or(app.diff.as_ref().and_then(|d| d.editors.first())).map_or("your editor", |e| e.name.as_str());
             review_keys = format!(" click a line to open it in {ed} · Enter opens the first change · j/k file · [ ] turns · a all uncommitted · Esc close ");
             review_keys.as_str()

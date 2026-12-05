@@ -1,8 +1,9 @@
-//! Opens a file at a line in your editor: one click from a change an agent made to the line in
-//! the IDE you check it in. chud.app starts with launchd's short PATH, where `code` and `idea`
-//! are usually missing, so editors are reached the way macOS reaches them: VS Code and its forks
-//! through their URL schemes, JetBrains IDEs through `open --args` as their own command-line
-//! launcher does, Zed and Sublime Text through the client inside the app. All by absolute path.
+//! Opens a change in your editor: the repository as a project (its own window, or the one it is
+//! already open in) with the file at the line, so the agent's change is seen with everything
+//! around it. chud.app starts with launchd's short PATH, where `code` and `idea` are usually
+//! missing, so each editor is reached through what its app carries: VS Code and its forks
+//! through the `code` script inside the app, JetBrains IDEs through `open --args` as their own
+//! command-line launcher does, Zed and Sublime Text through their clients. All by absolute path.
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,13 +11,15 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Debug, PartialEq)]
 enum How {
-    /// `<scheme>://file/<path>:<line>:<col>`: VS Code and its forks
+    /// `bash <app's code script> <repo> -g <path>:<line>:<col>`: VS Code and its forks
+    Code(PathBuf),
+    /// `<scheme>://file/<path>:<line>:<col>`: a VS Code whose script is missing (the file only)
     Url(&'static str),
-    /// `open -na <app> --args --line <line> <path>`: JetBrains IDEs
+    /// `open -na <app> --args <repo> --line <line> <path>`: JetBrains IDEs
     Jetbrains,
-    /// `<client> <path>:<line>:<col>`: Zed, Sublime Text
+    /// `<client> <repo> <path>:<line>:<col>`: Zed, Sublime Text
     Client(PathBuf),
-    /// your own command, from config.json: `{file}`, `{line}` and `{col}` filled in
+    /// your own command, from config.json: `{root}`, `{file}`, `{line}` and `{col}` filled in
     Command(String),
 }
 
@@ -56,7 +59,11 @@ fn installed() -> Vec<Editor> {
     let mut found = vec![];
     for (app_name, scheme, name) in URL_APPS {
         if let Some(app) = dirs.iter().map(|d| d.join(format!("{app_name}.app"))).find(|a| a.exists()) {
-            found.push(Editor { name: name.to_string(), app, how: How::Url(scheme) });
+            // the `code` script (`cursor`, `codium`…) the app ships, not the tunnel binary beside it
+            let bin = app.join("Contents/Resources/app/bin");
+            let script = std::fs::read_dir(&bin).into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.is_file() && !p.to_string_lossy().contains("tunnel"));
+            let how = script.map_or(How::Url(scheme), How::Code);
+            found.push(Editor { name: name.to_string(), app, how });
         }
     }
     for dir in &dirs {
@@ -112,24 +119,26 @@ fn running_programs() -> String {
 }
 
 impl Editor {
-    /// The program and arguments that open `file` at `line`.
-    fn command(&self, file: &Path, line: u32) -> (String, Vec<String>) {
-        let path = file.display().to_string();
+    /// The program and arguments that open the repository `root` as a project, with `file` at
+    /// `line`.
+    fn command(&self, root: &Path, file: &Path, line: u32) -> (String, Vec<String>) {
+        let (root, path) = (root.display().to_string(), file.display().to_string());
         match &self.how {
+            How::Code(script) => ("/bin/bash".into(), vec![script.display().to_string(), root, "-g".into(), format!("{path}:{line}:1")]),
             How::Url(scheme) => ("/usr/bin/open".into(), vec![format!("{scheme}://file{}:{line}:1", url_path(&path))]),
-            How::Jetbrains => ("/usr/bin/open".into(), vec!["-na".into(), self.app.display().to_string(), "--args".into(), "--line".into(), line.to_string(), path]),
-            How::Client(client) => (client.display().to_string(), vec![format!("{path}:{line}:1")]),
+            How::Jetbrains => ("/usr/bin/open".into(), vec!["-na".into(), self.app.display().to_string(), "--args".into(), root, "--line".into(), line.to_string(), path]),
+            How::Client(client) => (client.display().to_string(), vec![root, format!("{path}:{line}:1")]),
             How::Command(template) => {
-                let filled = template.replace("{file}", &shell_quote(&path)).replace("{line}", &line.to_string()).replace("{col}", "1");
+                let filled = template.replace("{root}", &shell_quote(&root)).replace("{file}", &shell_quote(&path)).replace("{line}", &line.to_string()).replace("{col}", "1");
                 ("/bin/sh".into(), vec!["-c".into(), filled])
             }
         }
     }
 
-    /// Opens `file` at `line`, without waiting for the editor and without it belonging to chud:
-    /// quitting chud leaves the editor alone.
-    pub fn open(&self, file: &Path, line: u32) -> Result<(), String> {
-        let (program, args) = self.command(file, line.max(1));
+    /// Opens the repository `root` with `file` at `line`, without waiting for the editor and
+    /// without it belonging to chud: quitting chud leaves the editor alone.
+    pub fn open(&self, root: &Path, file: &Path, line: u32) -> Result<(), String> {
+        let (program, args) = self.command(root, file, line.max(1));
         let mut cmd = Command::new(&program);
         cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(unix)]
@@ -165,16 +174,20 @@ mod tests {
     }
 
     #[test]
-    fn each_kind_of_editor_is_told_the_line() {
-        let file = Path::new("/Users/me/My Code/café.rs");
-        let code = ed("Visual Studio Code - Insiders", "/Applications/Visual Studio Code - Insiders.app", How::Url("vscode-insiders"));
-        assert_eq!(code.command(file, 42).1, ["vscode-insiders://file/Users/me/My%20Code/caf%C3%A9.rs:42:1"]);
+    fn each_kind_of_editor_opens_the_repository_at_the_line() {
+        let (root, file) = (Path::new("/Users/me/My Code"), Path::new("/Users/me/My Code/café.rs"));
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let script = "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code";
+        let code = ed("VS Code Insiders", "/Applications/Visual Studio Code - Insiders.app", How::Code(script.into()));
+        assert_eq!(code.command(root, file, 42), ("/bin/bash".into(), s(&[script, "/Users/me/My Code", "-g", "/Users/me/My Code/café.rs:42:1"])));
+        let url = ed("VS Code", "/Applications/Visual Studio Code.app", How::Url("vscode"));
+        assert_eq!(url.command(root, file, 42).1, ["vscode://file/Users/me/My%20Code/caf%C3%A9.rs:42:1"]);
         let idea = ed("IntelliJ IDEA", "/Applications/IntelliJ IDEA.app", How::Jetbrains);
-        assert_eq!(idea.command(file, 7), ("/usr/bin/open".into(), vec!["-na".into(), "/Applications/IntelliJ IDEA.app".into(), "--args".into(), "--line".into(), "7".into(), "/Users/me/My Code/café.rs".into()]));
+        assert_eq!(idea.command(root, file, 7).1, s(&["-na", "/Applications/IntelliJ IDEA.app", "--args", "/Users/me/My Code", "--line", "7", "/Users/me/My Code/café.rs"]));
         let zed = ed("Zed", "/Applications/Zed.app", How::Client("/Applications/Zed.app/Contents/MacOS/cli".into()));
-        assert_eq!(zed.command(file, 3).1, ["/Users/me/My Code/café.rs:3:1"]);
-        let mine = ed("nvim", "", How::Command("nvim +{line} {file}".into()));
-        assert_eq!(mine.command(Path::new("/tmp/it's.rs"), 9).1[1], r"nvim +9 '/tmp/it'\''s.rs'");
+        assert_eq!(zed.command(root, file, 3).1, s(&["/Users/me/My Code", "/Users/me/My Code/café.rs:3:1"]));
+        let mine = ed("nvim", "", How::Command("nvim --cmd 'cd {root}' +{line} {file}".into()));
+        assert_eq!(mine.command(Path::new("/tmp"), Path::new("/tmp/it's.rs"), 9).1[1], r"nvim --cmd 'cd '/tmp'' +9 '/tmp/it'\''s.rs'");
     }
 
     #[test]
@@ -198,6 +211,6 @@ mod tests {
     fn which_editor() {
         println!("installed: {:?}", installed().iter().map(|e| &e.name).collect::<Vec<_>>());
         let e = pick().expect("an editor");
-        println!("picked: {} → {:?}", e.name, e.command(Path::new("/tmp/x y.rs"), 10));
+        println!("picked: {} → {:?}", e.name, e.command(Path::new("/tmp"), Path::new("/tmp/x y.rs"), 10));
     }
 }
