@@ -892,6 +892,11 @@ impl Session {
         s.summary.clear();
         s.sid.clear();
         s.asking = false;
+        // an agent that left mid-turn (quit, Ctrl-C) never said it stopped: the shell it gives
+        // way to is idle, and the turn it was in ends there (see check_status)
+        if self.agent == Agent::Shell && matches!(s.status, Status::Working | Status::NeedsInput) {
+            s.status = Status::Idle;
+        }
         true
     }
 
@@ -1406,6 +1411,26 @@ mod tests {
         assert_eq!(found(Agent::Claude, 1), None);
         assert_eq!(found(Agent::Shell, 4242), None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A turn runs from the agent working until it stops (see App::check_status): one prompt
+    /// whose status dipped back to Idle or Done between tool calls would count as several turns,
+    /// and the header would show only the last one's changes.
+    #[test]
+    fn one_prompt_is_one_turn_in_the_recordings() {
+        for (name, raw) in [("copilot", &include_bytes!("../fixtures/copilot.raw")[..]), ("claude", &include_bytes!("../fixtures/claude.raw")[..])] {
+            let mut p = vt100::Parser::new_with_callbacks(40, 120, 0, Signals::default());
+            let mut seen = vec![];
+            for chunk in raw.chunks(16) {
+                p.process(chunk);
+                let st = p.callbacks().status;
+                if seen.last() != Some(&st) {
+                    seen.push(st);
+                }
+            }
+            let working = seen.iter().filter(|s| **s == Status::Working).count();
+            assert_eq!(working, 1, "{name}: {seen:?}");
+        }
     }
 
     // Raw PTY output recorded from a real `copilot` run: prompt -> work -> finish.

@@ -1007,6 +1007,12 @@ impl App {
         let agent = self.sessions[i].probe();
         if agent {
             self.sessions[i].refresh_usage();
+            // an agent started in a shell: the shell already counted `claude` as a command at
+            // work, so the agent's own working would look like no change and start no turn
+            let s = &mut self.sessions[i];
+            if !matches!(s.agent, Agent::Shell | Agent::Other(_)) && s.seen == Status::Working && !s.turning() {
+                s.seen = Status::Idle;
+            }
         }
         self.save_chat(i);
         agent

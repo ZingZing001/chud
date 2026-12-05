@@ -18,14 +18,19 @@ def check(name, ok, detail=""):
 # A stand-in Claude: Enter starts a turn that edits a.txt and commits it, edits b.txt, creates
 # c.txt, then stops; the next turn edits a.txt once more. It reports like the warp plugin does.
 AGENT = r'''#!/usr/bin/env python3
-import subprocess, sys, time
+import os, subprocess, sys, time
 osc = lambda e: (sys.stdout.write('\x1b]777;notify;warp://cli-agent;{"event":"%s"}\x07' % e), sys.stdout.flush())
 git = lambda *a: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", *a], check=True, capture_output=True)
-print("stand-in agent: Enter starts a turn", flush=True)
-turn = 0
-for _ in sys.stdin:
-    turn += 1
+print("stand-in agent: Enter starts a turn, q quits in the middle of one", flush=True)
+for line in sys.stdin:
+    # turns are counted across runs of the agent, in a file beside it
+    turn = int(open("../turns").read()) + 1 if os.path.exists("../turns") else 1
+    open("../turns", "w").write(str(turn))
     osc("prompt_submit")
+    if line.strip() == "q":
+        time.sleep(0.8)
+        open("d.txt", "w").write("one\ntwo\n")
+        sys.exit(0)  # gone mid-turn: no stop
     time.sleep(0.8)
     if turn == 1:
         lines = open("a.txt").read().splitlines()
@@ -109,6 +114,41 @@ mark = len(out)
 c.type("[", 1)
 # only what differs is redrawn: the first turn's other files reappear in the list
 check("and [ goes back to the turn before", "c.txt" in text(mark) and "b.txt" in text(mark), text(mark)[-300:])
+c.kill()
+
+# The agent as people usually run it: typed into a shell, or a restored chat in one. Quitting it
+# in the middle of a turn ends that turn, and the next run's turns are counted again.
+home2 = Home()
+proj = home2.dir + "/proj"
+os.makedirs(proj)
+open(f"{proj}/a.txt", "w").write("".join(f"line {i}\n" for i in range(1, 11)))
+subprocess.run("git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm base", shell=True, cwd=proj, check=True)
+open(f"{home2.dir}/agent.py", "w").write(AGENT)
+open(f"{home2.dir}/turns", "w").write("1")  # straight to the later turns' edits
+open(f"{home2.dir}/agent.c", "w").write('#include <stdlib.h>\nint main(void) { return system("exec python3 %s/agent.py"); }\n' % home2.dir)
+subprocess.run(["cc", "-w", "-o", f"{home2.bin}/claude", f"{home2.dir}/agent.c"], check=True)
+open(f"{home2.dir}/.config/chud/config.json", "w").write(json.dumps(cfg))
+home2.state({"side": 34, "groups": [{"id": 0, "name": "all", "collapsed": False}],
+             "sessions": [{"argv": ["zsh"], "cwd": proj, "group": 0, "sid": "", "worked": 0, "resume": None}], "layout": 0})
+out = bytearray()
+c = Chud(binary, home2, cols=150, rows=40, feed=out.extend)
+c.pump(3)
+c.type("claude\r", 2.5)
+mark = len(out)
+c.type("\r", 4)
+check("in a shell: the turn is counted", "+1 −0 · 1 file" in text(mark), text(mark)[-400:])
+c.type("q\r", 3)  # the agent quits in the middle of a turn, back to the shell
+c.type("claude\r", 2.5)
+c.type("\r", 4)
+mark = len(out)
+os.write(c.fd, b"\x01d")
+c.pump(1.5)
+now = text(mark)
+# the review's title is drawn whole (the header's count only redraws the digit that changed)
+check("after quitting mid-turn, the next turn is counted on its own", "turn 3 of 3 · +1 −0 · 1 file" in now, now[-500:])
+mark = len(out)
+c.type("[", 1)
+check("and the turn cut short was kept as one of its own, with what it did before it quit", "d.txt" in text(mark), text(mark)[-300:])
 c.kill()
 
 print("\n" + ("all passed" if not failed else f"{len(failed)} failed: {', '.join(failed)}"))
