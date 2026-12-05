@@ -1,6 +1,7 @@
 mod agents;
 mod chud;
 mod config;
+mod editor;
 mod git;
 mod layout;
 mod update;
@@ -132,22 +133,50 @@ impl Prompt {
     }
 }
 
+/// What the review shows: one turn of a session's, or everything uncommitted in a repository.
+enum Scope {
+    Live,
+    Turn { session: usize, turn: session::Turn },
+}
+
 struct Diff {
     root: PathBuf,
-    files: Vec<(String, String)>,
+    scope: Scope,
+    files: Vec<git::Change>,
     sel: usize,
-    text: String,
+    lines: Vec<git::DiffLine>,
     scroll: u16,
+    /// the editors a change can be opened in, one button each
+    editors: Vec<editor::Editor>,
 }
 
 impl Diff {
+    fn new(root: PathBuf, scope: Scope) -> Diff {
+        let files = match &scope {
+            Scope::Turn { turn, .. } => turn.changes.clone(),
+            Scope::Live => git::changes(&root),
+        };
+        let mut d = Diff { root, scope, files, sel: 0, lines: vec![], scroll: 0, editors: editor::all() };
+        d.load();
+        d
+    }
+
     fn load(&mut self) {
         self.scroll = 0;
-        self.text = match self.files.get(self.sel) {
-            Some((code, path)) => git::diff(&self.root, code, path),
-            None if git::root(&self.root).is_err() => "Not a git repository, so there's nothing to review.".into(),
-            None => "working tree clean".into(),
+        let text = match (self.files.get(self.sel), &self.scope) {
+            (Some(c), Scope::Turn { turn, .. }) => git::diff_between(&self.root, &turn.before, &turn.after, c),
+            (Some(c), Scope::Live) => git::diff(&self.root, &c.code, &c.path),
+            (None, _) if git::root(&self.root).is_err() => "Not a git repository, so there's nothing to review.".into(),
+            (None, Scope::Turn { .. }) => "This turn changed no files.".into(),
+            (None, Scope::Live) => "working tree clean".into(),
         };
+        self.lines = git::parse_diff(&text);
+    }
+
+    /// The line to open for the selected file: the first change at or below the top of the view.
+    fn line_in_view(&self) -> Option<u32> {
+        let changed = |l: &&git::DiffLine| l.at.is_some() && (l.text.starts_with('+') || l.text.starts_with('-')) && !l.text.starts_with("+++") && !l.text.starts_with("---");
+        self.lines.iter().skip(self.scroll as usize).find(changed).or_else(|| self.lines.iter().find(changed)).and_then(|l| l.at)
     }
 }
 
@@ -187,6 +216,14 @@ enum DiffAct {
     Discard,
     Refresh,
     Close,
+    /// open the selected change in this editor (an index into `Diff::editors`)
+    Open(usize),
+    /// the session's turn before or after the one shown
+    Earlier,
+    Later,
+    /// everything uncommitted in the repository, or back to the session's last turn
+    Live,
+    LastTurn,
 }
 
 /// What a click landed on (ui::draw records a rectangle for each).
@@ -204,6 +241,10 @@ enum Hit {
     Cancel,
     DiffFile(usize),
     DiffAct(DiffAct),
+    /// a row of the diff: a click opens the editor at its line
+    DiffLine(usize),
+    /// a session's "+42 −7 · 3 files": opens what its last turn changed
+    Review(usize),
     Card(usize),
     Cards,
     /// the terminal pane showing this session
@@ -528,6 +569,8 @@ struct App {
     prefix: bool,
     prompt: Option<Prompt>,
     diff: Option<Diff>,
+    /// the editor you last opened a change in: a click on a line goes there too
+    editor: Option<editor::Editor>,
     dash: bool,
     dash_scroll: u16,
     help: bool,
@@ -660,6 +703,7 @@ fn run(term: &mut Term) -> Result<bool> {
     usage::prune_contexts();
     agents::init(&cfg); // before any session is classified
     shell::init(&cfg); // before any session starts
+    editor::init(&cfg);
     let var = |k| std::env::var(k).ok();
     let mascot = config::setting(&cfg, "mascot", "CHUD_MASCOT");
     chud::set_safe(!ui::block_glyphs(var("TERM_PROGRAM").as_deref(), mascot.as_deref()));
@@ -710,6 +754,7 @@ fn run(term: &mut Term) -> Result<bool> {
                     || s.petted()
                     || s.probe_due()
                     || s.shell_running()
+                    || s.note.is_some()
             });
         let scrolling = app.past_edge() != 0;
         let wait = match (scrolling, ticking) {
@@ -775,6 +820,7 @@ impl App {
             prefix: false,
             prompt: None,
             diff: None,
+            editor: None,
             dash: false,
             dash_scroll: 0,
             help: false,
@@ -840,6 +886,22 @@ impl App {
                 self.input(e);
                 true
             }
+            Event::Turn(id, turn) => {
+                let Some(s) = self.sessions.iter_mut().find(|s| s.id == id) else { return false };
+                let stat = turn.ok().map(|t| {
+                    let stat = t.stat;
+                    s.add_turn(t);
+                    stat
+                });
+                // the Done notification waited for this, so it can say what changed
+                if let Some((title, body, _)) = s.note.take() {
+                    notify(&title, &match stat {
+                        Some(st) if st.files > 0 => format!("{body} · {}", ui::stat_text(st)),
+                        _ => body,
+                    });
+                }
+                true
+            }
             Event::Repo(root, repo) => {
                 match repo {
                     Some(repo) => self.repos.insert(root, repo),
@@ -872,12 +934,22 @@ impl App {
 
     fn check_status(&mut self, i: usize) -> bool {
         let attention = i != self.sel || !self.focused;
-        let s = &mut self.sessions[i];
-        let st = s.status();
-        if st == s.seen {
+        let st = self.sessions[i].status();
+        if st == self.sessions[i].seen {
             return false;
         }
+        // another session at work in the same repository: this turn's changes may be partly its
+        let root = self.sessions[i].repo.clone();
+        let crowded = root.is_some() && self.sessions.iter().enumerate().any(|(k, o)| k != i && o.repo == root && o.status() == Status::Working);
+        let s = &mut self.sessions[i];
         s.seen = st;
+        // An agent's turn runs from when it starts working until it stops; a permission prompt
+        // in the middle is part of the turn. A shell's commands aren't turns.
+        if st == Status::Working && !matches!(s.agent, Agent::Shell | Agent::Other(_)) {
+            s.turn_started();
+        }
+        s.turn_shared |= crowded && s.turning();
+        let ended = matches!(st, Status::Done | Status::Idle | Status::Exited) && s.turn_ended();
         if st == Status::Working {
             s.working_since = s.working_since.or(Some(Instant::now()));
         } else if let Some(t) = s.working_since.take() {
@@ -889,7 +961,12 @@ impl App {
             let s = &mut self.sessions[i];
             if attention {
                 s.unread = true;
-                notify(&format!("{} · {}", s.label(), ui::label(st)), &s.detail());
+                let (title, body) = (format!("{} · {}", s.label(), ui::label(st)), s.detail());
+                match ended {
+                    // held until the turn's changes are measured (Event::Turn), or a moment at most
+                    true => s.note = Some((title, body, Instant::now())),
+                    false => notify(&title, &body),
+                }
             }
             if st == Status::Done && i == self.sel {
                 self.refresh_diff();
@@ -948,6 +1025,11 @@ impl App {
 
     /// Once a second while something works or the summary is open: keep usage numbers fresh.
     fn tick(&mut self) {
+        for s in &mut self.sessions {
+            if let Some((title, body, _)) = s.note.take_if(|(.., since)| since.elapsed() > Duration::from_millis(1500)) {
+                notify(&title, &body); // a repository too slow to measure doesn't hold it back
+            }
+        }
         // agents that report nothing themselves: gone quiet after working means done
         for i in 0..self.sessions.len() {
             if self.follow_shell(i) {
@@ -1276,7 +1358,7 @@ impl App {
                 let failed = self.diff.as_ref().and_then(|d| git::commit_all(&d.root, input).err());
                 self.refresh_diff();
                 if let (Some(e), Some(d)) = (failed, &mut self.diff) {
-                    d.text = e; // shown in the diff view, where you committed
+                    d.lines = git::parse_diff(&e); // shown in the diff view, where you committed
                 }
             }
             Ask::Rename => {
@@ -1315,10 +1397,10 @@ impl App {
             }
             Ask::Discard => {
                 let file = self.diff.as_ref().and_then(|d| Some((d.root.clone(), d.files.get(d.sel)?.clone())));
-                let failed = file.and_then(|(root, (code, path))| git::discard(&root, &code, &path).err());
+                let failed = file.and_then(|(root, c)| git::discard(&root, &c.code, &c.path).err());
                 self.refresh_diff();
                 if let (Some(e), Some(d)) = (failed, &mut self.diff) {
-                    d.text = e;
+                    d.lines = git::parse_diff(&e);
                 }
             }
             Ask::Quit => self.quit = true,
@@ -1765,18 +1847,37 @@ impl App {
         }
     }
 
+    /// The review for the selected session: what its last turn changed, or, before it has
+    /// finished one, everything uncommitted where it is.
     fn open_diff(&mut self) {
+        let last = self.sessions.get(self.sel).and_then(|s| s.last_turn()).map(|t| t.id);
+        match last {
+            Some(t) => self.open_turn(self.sel, t),
+            None => self.open_live(),
+        }
+    }
+
+    /// Everything uncommitted in the selected session's repository.
+    fn open_live(&mut self) {
         let Some(s) = self.sessions.get(self.sel) else { return };
         // outside a repo the view opens anyway and says so (Diff::load)
         let here = s.here();
         let root = git::root(&here).unwrap_or(here);
         self.dash = false;
-        self.diff = Some(Diff { root, files: vec![], sel: 0, text: String::new(), scroll: 0 });
-        self.refresh_diff();
+        self.diff = Some(Diff::new(root, Scope::Live));
     }
 
+    /// What turn `turn` of session `i` changed.
+    fn open_turn(&mut self, i: usize, turn: u64) {
+        let Some(s) = self.sessions.get(i) else { return };
+        let Some(t) = s.turns.iter().find(|t| t.id == turn) else { return };
+        self.dash = false;
+        self.diff = Some(Diff::new(t.root.clone(), Scope::Turn { session: s.id, turn: t.clone() }));
+    }
+
+    /// A live review follows the working tree; a turn's never changes.
     fn refresh_diff(&mut self) {
-        if let Some(d) = &mut self.diff {
+        if let Some(d) = self.diff.as_mut().filter(|d| matches!(d.scope, Scope::Live)) {
             d.files = git::changes(&d.root);
             d.sel = d.sel.min(d.files.len().saturating_sub(1));
             d.load();
@@ -1784,14 +1885,63 @@ impl App {
     }
 
     fn diff_act(&mut self, act: DiffAct) {
-        let has_files = self.diff.as_ref().is_some_and(|d| !d.files.is_empty());
+        let Some(d) = &self.diff else { return };
+        let live = matches!(d.scope, Scope::Live);
+        let has_files = !d.files.is_empty();
+        // the turn shown, as (session index, its place among the session's turns)
+        let place = match &d.scope {
+            Scope::Turn { session, turn } => self.sessions.iter().position(|s| s.id == *session).and_then(|i| Some((i, self.sessions[i].turns.iter().position(|t| t.id == turn.id)?))),
+            Scope::Live => None,
+        };
         match act {
-            DiffAct::Commit if has_files => self.prompt = Some(Prompt::new(Ask::Commit, String::new())),
-            DiffAct::Discard if has_files => self.prompt = Some(Prompt::new(Ask::Discard, String::new())),
+            // committing and discarding act on the whole working tree: not something a past
+            // turn's review should offer
+            DiffAct::Commit if live && has_files => self.prompt = Some(Prompt::new(Ask::Commit, String::new())),
+            DiffAct::Discard if live && has_files => self.prompt = Some(Prompt::new(Ask::Discard, String::new())),
             DiffAct::Refresh => self.refresh_diff(),
             DiffAct::Close => self.diff = None,
+            DiffAct::Open(k) => self.open_change(Some(k), None),
+            DiffAct::Earlier | DiffAct::Later => {
+                if let Some((i, k)) = place {
+                    let k = if act == DiffAct::Earlier { k.checked_sub(1) } else { Some(k + 1) };
+                    if let Some(t) = k.and_then(|k| self.sessions[i].turns.get(k)).map(|t| t.id) {
+                        self.open_turn(i, t);
+                    }
+                }
+            }
+            DiffAct::Live => self.open_live(),
+            DiffAct::LastTurn => self.open_diff(),
             _ => {}
         }
+    }
+
+    /// Opens the selected change in an editor: `which` of the review's buttons, else the one you
+    /// used last, else the one chud picks (see editor::pick). At `line`, else at the first
+    /// change in view.
+    fn open_change(&mut self, which: Option<usize>, line: Option<u32>) {
+        let Some(d) = &self.diff else { return };
+        let Some(c) = d.files.get(d.sel) else { return };
+        if c.code.trim() == "D" {
+            self.flash = Some(format!(" {} was deleted, so there is nothing to open ", c.path));
+            return;
+        }
+        let line = line.or_else(|| d.line_in_view()).unwrap_or(1);
+        let chosen = match which {
+            Some(k) => d.editors.get(k).cloned(),
+            None => self.editor.clone().or_else(editor::pick),
+        };
+        let Some(ed) = chosen else {
+            self.flash = Some(format!(r#" no editor found · set "editor" in {} "#, config::path().display()));
+            return;
+        };
+        // ponytail: a turn's line numbers are the file's as the turn ended; edits since then
+        // can move them. Exact for the latest turn, which is the one people open.
+        let (file, path) = (d.root.join(&c.path), c.path.clone());
+        self.flash = Some(match ed.open(&file, line) {
+            Ok(()) => format!(" opened {path}:{line} in {} ", ed.name),
+            Err(e) => format!(" {e} "),
+        });
+        self.editor = Some(ed);
     }
 
     fn diff_key(&mut self, k: KeyEvent) {
@@ -1808,6 +1958,11 @@ impl App {
             }
             KeyCode::Char('J') | KeyCode::PageDown | KeyCode::Char(' ') => d.scroll = d.scroll.saturating_add(20),
             KeyCode::Char('K') | KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(20),
+            KeyCode::Enter | KeyCode::Char('o') => self.open_change(None, None),
+            KeyCode::Char('[') => self.diff_act(DiffAct::Earlier),
+            KeyCode::Char(']') => self.diff_act(DiffAct::Later),
+            KeyCode::Char('a') => self.diff_act(DiffAct::Live),
+            KeyCode::Char('t') => self.diff_act(DiffAct::LastTurn),
             KeyCode::Char('c') => self.diff_act(DiffAct::Commit),
             KeyCode::Char('r') => self.diff_act(DiffAct::Discard),
             KeyCode::Char('R') => self.diff_act(DiffAct::Refresh),
@@ -2108,6 +2263,16 @@ impl App {
                 }
             }
             Some(Hit::DiffAct(a)) => self.diff_act(a),
+            Some(Hit::DiffLine(k)) => {
+                let line = self.diff.as_ref().and_then(|d| d.lines.get(k)?.at);
+                if line.is_some() {
+                    self.open_change(None, line);
+                }
+            }
+            Some(Hit::Review(i)) => {
+                self.select(i);
+                self.open_diff();
+            }
             Some(Hit::Card(i)) => self.select(i),
             Some(Hit::Pane(i)) => {
                 if i != self.sel {

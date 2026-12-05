@@ -21,7 +21,7 @@ It runs as a TUI inside any terminal, or as its own macOS app with bundled fonts
 | **Context fullness** | Per-session bar in the sidebar showing how full each agent's context window is. |
 | **Groups** | Put sessions in named, foldable groups; drag sessions to reorder or regroup them. |
 | **Dashboard** | Summary page with token charts, working time, and every agent's chud — for Claude, Copilot and Codex alike. |
-| **Diff review** | See the repo's changed files, then commit or discard without leaving chud. |
+| **What each turn changed** | When an agent finishes, its header says what the turn changed (`+42 −7 · 3 files`), counted between the repo as the turn began and as it ended, so work the agent committed itself and files it created are included, and another agent's earlier work is not. The Done notification says it too. Click it for the turn's review: every changed row is numbered, and a click opens your editor at that line (VS Code and its forks, IntelliJ and the other JetBrains IDEs, Zed, Sublime Text), with a button for each one you have. `[` and `]` step through the session's last 20 turns; **All uncommitted** shows the whole working tree, to commit or discard. |
 | **Copy and paste** | Drag over the terminal to select and copy; hold past the pane's edge and it keeps scrolling, in Claude and Copilot too. ⌘V pastes. `C-a y` copies the whole session view. |
 | **Updates itself** | Checks GitHub every half hour and whenever you open **About**, builds the new version in the background, and restarts into it at a click, sessions and all. |
 | **Shells that report in** | A zsh session tells chud where it is and how each command went, the way iTerm2's and Ghostty's shell integration do, without touching your dotfiles. Its header shows the folder, the branch and its changes (`main ⇡2 +1 !3 ?2`), the Python environment, and how the last command went (`✕ exit 1 · 12s`), so the prompt can stay small. A command that runs 10 seconds or more marks the session done and notifies you if you are elsewhere; a new terminal, a diff and a restart all open where the shell is now. |
@@ -95,6 +95,13 @@ Shell integration is on for zsh sessions; it adds a few milliseconds to a shell'
 
 `shell_integration: false` turns it all off, `zsh_kit: false` keeps the header but not the kit, and `notify_after` is how many seconds a command runs before its end is news (10 by default).
 
+chud opens changes in the editor you have open, else the first it finds installed. To choose, name it, or give a command with `{file}` and `{line}`:
+
+```json
+{ "editor": "IntelliJ IDEA" }
+{ "editor": "/opt/homebrew/bin/nvim-qt +{line} {file}" }
+```
+
 Environment overrides, handy for scripts: `CHUD_THEME=light|dark`, `CHUD_MASCOT=blocks|safe`, `CHUD_SETUP=skip`.
 
 ## Usage
@@ -131,7 +138,7 @@ Every shortcut starts with the `Ctrl-a` prefix:
 | `C-a \|` / `C-a -` | Show the next session beside / below this one |
 | `C-a o` | Move to the next pane |
 | `C-a w` | Close this pane (the session keeps running) |
-| `C-a d` | Diff review (`c` commit, `r` discard, `R` refresh) |
+| `C-a d` | Review what the session's last turn changed (`Enter` opens it in your editor, `[` `]` turns, `a` all uncommitted, `c` commit, `r` discard) |
 | `C-a s` | Dashboard |
 | `C-a a` | About: the version you're running, a check for a newer one, and restart into it |
 | `C-a x` | Kill session |
@@ -165,7 +172,8 @@ Where things live:
 | [`src/session.rs`](src/session.rs) | PTYs, agent detection and status parsing |
 | [`src/usage.rs`](src/usage.rs) | Token usage from agent logs, plan limits |
 | [`src/chud.rs`](src/chud.rs) | The pixel chud |
-| [`src/git.rs`](src/git.rs) | Diff review, commits, the header's branch and changes |
+| [`src/git.rs`](src/git.rs) | Turn snapshots and diffs, commits, the header's branch and changes |
+| [`src/editor.rs`](src/editor.rs) | Opening a file at a line in your editor |
 | [`src/shell.rs`](src/shell.rs), [`shell/zsh/`](shell/zsh/) | Shell integration and the zsh kit |
 | [`app/`](app/) | The macOS window ([iced](https://iced.rs) + [iced_term](https://github.com/Harzu/iced_term)), icon, fonts |
 | [`fixtures/`](fixtures/) | Raw terminal recordings of real Claude and Copilot sessions |

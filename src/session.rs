@@ -25,6 +25,8 @@ pub enum Event {
     Copilot(Option<(usage::Window, u64)>),
     /// a repository's branch and changes, looked at in the background (see git::watch)
     Repo(PathBuf, Option<crate::git::Repo>),
+    /// what a session's turn changed, measured in the background (see `Session::turn_started`)
+    Turn(usize, Result<Turn, String>),
     /// a newer chud was pulled and built, or the attempt failed
     Updated(crate::update::Update),
     /// the walkthrough's background checks: the warp plugin, then gh
@@ -332,6 +334,17 @@ pub struct Session {
     plain: Option<(i32, String)>,
     /// the repository the session's folder is in, as last looked up (see `follow_shell`)
     pub repo: Option<PathBuf>,
+    /// what the agent's recent turns changed, oldest first (see `turn_started`)
+    pub turns: Vec<Turn>,
+    /// the turn under way, and the repository it is measured in
+    turn: Option<(u64, PathBuf)>,
+    turns_begun: u64,
+    /// another session worked in the same repository during the turn under way
+    pub turn_shared: bool,
+    snaps: Option<Sender<Snap>>,
+    events: Sender<Event>,
+    /// a Done notification held back until the turn's changes are measured: title, body, since
+    pub note: Option<(String, String, Instant)>,
     /// the folder the shell last reported, to notice it moving
     shell_cwd: Option<PathBuf>,
     /// an agent came to the front during the shell's current command: its end is the agent's
@@ -352,6 +365,54 @@ pub struct Session {
     writer: Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+}
+
+/// One turn of an agent's: its repository as the turn began and as it ended, and what changed
+/// between, whoever committed it.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    pub id: u64,
+    pub root: PathBuf,
+    pub before: String,
+    pub after: String,
+    pub changes: Vec<crate::git::Change>,
+    pub stat: crate::git::Stat,
+    /// another session was working in the same repository meanwhile: some changes may be its
+    pub shared: bool,
+}
+
+enum Snap {
+    Start(u64, PathBuf),
+    End(u64, PathBuf, bool),
+}
+
+/// A session's snapshots, on a thread of its own and in order: a slow git status elsewhere
+/// can't hold up the start of a turn while the agent edits, and a short turn's end can't
+/// overtake its start. The thread ends with the session.
+fn snapper(id: usize, events: Sender<Event>) -> Sender<Snap> {
+    let (send, jobs) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("chud-snapshot".into()).spawn(move || {
+        let mut start: Option<(u64, Result<String, String>)> = None;
+        for job in jobs {
+            match job {
+                Snap::Start(t, root) => start = Some((t, crate::git::snapshot(&root))),
+                Snap::End(t, root, shared) => {
+                    let turn = match start.take() {
+                        Some((s, Ok(before))) if s == t => crate::git::snapshot(&root).and_then(|after| {
+                            let changes = crate::git::changes_between(&root, &before, &after)?;
+                            Ok(Turn { id: t, stat: crate::git::Stat::of(&changes), changes, root, before, after, shared })
+                        }),
+                        Some((_, Err(e))) => Err(e),
+                        _ => Err("it began before chud was watching".into()),
+                    };
+                    if events.send(Event::Turn(id, turn)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    send
 }
 
 /// What a shell with chud's integration has said, for drawing it.
@@ -464,7 +525,7 @@ impl Session {
             5000,
             Signals::default(),
         ))));
-        let (p, w) = (parser.clone(), writer.clone());
+        let (p, w, events) = (parser.clone(), writer.clone(), tx.clone());
         let unseen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waiting = unseen.clone();
         let read = move || {
@@ -486,6 +547,13 @@ impl Session {
 
         let repo = crate::git::find_root(&cwd);
         Ok(Self {
+            turns: vec![],
+            turn: None,
+            turns_begun: 0,
+            turn_shared: false,
+            snaps: None,
+            events,
+            note: None,
             id,
             argv,
             cwd,
@@ -666,6 +734,41 @@ impl Session {
         let p = self.parser.lock();
         let sh = &p.callbacks().shell;
         sh.integrated.then(|| ShellView { running: sh.running, last: sh.last, venv: sh.venv.clone(), conda: sh.conda.clone() })
+    }
+
+    /// The agent started working: the repository as it is now is what this turn is measured
+    /// from. Taken in the background within milliseconds, long before a model's first edit.
+    pub fn turn_started(&mut self) {
+        let Some(root) = self.repo.clone().filter(|_| self.turn.is_none()) else { return };
+        self.turns_begun += 1;
+        self.turn = Some((self.turns_begun, root.clone()));
+        self.turn_shared = false;
+        let (id, events) = (self.id, self.events.clone());
+        let _ = self.snaps.get_or_insert_with(|| snapper(id, events)).send(Snap::Start(self.turns_begun, root));
+    }
+
+    /// The agent stopped: what the turn changed arrives as `Event::Turn`. True if one was under way.
+    pub fn turn_ended(&mut self) -> bool {
+        let (Some((t, root)), Some(snaps)) = (self.turn.take(), &self.snaps) else { return false };
+        snaps.send(Snap::End(t, root, self.turn_shared)).is_ok()
+    }
+
+    /// A turn is under way.
+    pub fn turning(&self) -> bool {
+        self.turn.is_some()
+    }
+
+    /// A finished turn arrived: kept with the last twenty.
+    pub fn add_turn(&mut self, turn: Turn) {
+        self.turns.push(turn);
+        if self.turns.len() > 20 {
+            self.turns.remove(0);
+        }
+    }
+
+    /// The latest finished turn, while no other is under way.
+    pub fn last_turn(&self) -> Option<&Turn> {
+        self.turns.last().filter(|_| self.turn.is_none())
     }
 
     /// A shell command is running.

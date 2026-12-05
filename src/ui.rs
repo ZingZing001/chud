@@ -4,7 +4,7 @@ use crate::theme::p as pal;
 use crate::update::Update;
 use crate::usage::{local_minute, now_secs, Plan, Window};
 use crate::setup::{Check, StatusLine};
-use crate::{AboutAct, App, Ask, Diff, DiffAct, Drag, Hit, Menu, Prompt, Row, Setup, Tool, SETUP_STEPS};
+use crate::{AboutAct, App, Ask, Diff, DiffAct, Drag, Hit, Menu, Prompt, Row, Scope, Setup, Tool, SETUP_STEPS};
 use ratatui::prelude::*;
 use ratatui::symbols::Marker;
 use ratatui::widgets::{
@@ -184,7 +184,7 @@ pub fn draw(f: &mut Frame, app: &App) -> Hits {
     toolbar(f, app, top, &mut hits);
     sidebar(f, app, side, &mut hits);
     if let Some(d) = &app.diff {
-        diff(f, d, main, &mut hits);
+        diff(f, app, d, main, &mut hits);
     } else if app.dash {
         dashboard(f, app, main, &mut hits);
     } else if !app.sessions.is_empty() {
@@ -499,6 +499,9 @@ fn session_header(f: &mut Frame, s: &Session, i: usize, plan: &Plan, repo: Optio
     let words = |r: Rect| if pet { Rect { width: r.width - w - gap, ..r } } else { r };
     let [top, second] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     f.render_widget(Block::new().bg(pal().bar_bg), area);
+    if area.height <= 1 {
+        turn_chip(s, i, &mut spans, words(top), hits); // a one-row header: it goes on that row
+    }
     f.render_widget(Line::from(spans).fg(pal().bar_fg).bg(pal().bar_bg), words(top));
     if second.height == 0 {
         return; // a shell: one line, and the terminal keeps the row
@@ -519,6 +522,7 @@ fn session_header(f: &mut Frame, s: &Session, i: usize, plan: &Plan, repo: Optio
     if s.compacting() {
         below.push("  compacting…".fg(pal().accent));
     }
+    turn_chip(s, i, &mut below, words(second), hits);
     f.render_widget(Line::from(below).fg(pal().bar_fg).bg(pal().bar_bg), words(second));
     if pet {
         let at = Rect::new(area.right() - w - gap, area.y, w, 2.min(area.height));
@@ -709,6 +713,11 @@ fn session_item(s: &Session, num: usize, headers: bool, width: u16, repo: Option
         (Status::Exited, Some(code), _) => format!("exited {code}"),
         (_, _, Some(sh)) => Some(shell_detail(&sh, repo)).filter(|d| !d.is_empty()).unwrap_or_else(|| label(st).into()),
         _ => Some(s.detail()).filter(|d| !d.is_empty()).unwrap_or_else(|| label(st).into()),
+    };
+    // what the last turn changed, quietly: the header carries the button
+    let detail = match s.last_turn().filter(|t| t.stat.files > 0) {
+        Some(t) => format!("{detail} · +{} −{}", t.stat.added, t.stat.removed),
+        None => detail,
     };
     let detail = match s.working_since {
         Some(t) => format!("{} · {detail}", elapsed(t.elapsed())),
@@ -934,55 +943,142 @@ fn card(f: &mut Frame, s: &Session, selected: bool, r: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn diff(f: &mut Frame, d: &Diff, area: Rect, hits: &mut Hits) {
+/// "+42 −7 · 3 files": what a turn changed, as the header, sidebar and notification say it.
+pub fn stat_text(st: crate::git::Stat) -> String {
+    format!("+{} −{} · {} file{}", st.added, st.removed, st.files, if st.files == 1 { "" } else { "s" })
+}
+
+/// The last turn's "+42 −7 · 3 files" at the end of a header row, if it fits: the one click from
+/// an agent finishing to the lines it changed. Nothing when the turn changed no files.
+fn turn_chip(s: &Session, i: usize, row: &mut Vec<Span<'static>>, area: Rect, hits: &mut Hits) {
+    let Some(t) = s.last_turn().filter(|t| t.stat.files > 0) else { return };
+    let chip = stat_chip(t.stat);
+    let x = area.x + row.iter().map(Span::width).sum::<usize>() as u16 + 2;
+    let w = chip.iter().map(Span::width).sum::<usize>() as u16;
+    if x + w <= area.right() {
+        hits.push((Rect::new(x, area.y, w, 1), Hit::Review(i)));
+        row.push("  ".into());
+        row.extend(chip);
+    }
+}
+
+/// The same, as a button: counts in the colours every diff uses for them (impeccable, Operate:
+/// a pattern people already read at a glance), on the toolbar buttons' background.
+fn stat_chip(st: crate::git::Stat) -> Vec<Span<'static>> {
+    let bg = pal().button_bg;
+    vec![
+        format!(" +{}", st.added).fg(Color::Green).bg(bg),
+        format!(" −{}", st.removed).fg(Color::Red).bg(bg),
+        format!(" · {} file{} ", st.files, if st.files == 1 { "" } else { "s" }).fg(pal().bar_fg).bg(bg),
+    ]
+}
+
+/// The review: a session's turn, or everything uncommitted. Each changed row opens your editor
+/// at its line, so the IDE you check changes in is one click away.
+fn diff(f: &mut Frame, app: &App, d: &Diff, area: Rect, hits: &mut Hits) {
     let [actions, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    // where the shown turn sits among its session's, for Earlier and Later
+    let place = match &d.scope {
+        Scope::Turn { session, turn } => app.sessions.iter().find(|s| s.id == *session).and_then(|s| Some((s.turns.iter().position(|t| t.id == turn.id)?, s.turns.len()))),
+        Scope::Live => None,
+    };
+    let mut buttons: Vec<(String, Option<DiffAct>)> = d.editors.iter().take(3).enumerate().map(|(k, e)| (format!(" Open in {} ", e.name), Some(DiffAct::Open(k)))).collect();
+    match (&d.scope, place) {
+        (Scope::Turn { .. }, Some((k, n))) => {
+            // greyed out, not hidden, at either end: the row keeps its shape (impeccable: states)
+            buttons.push((" ◀ Earlier ".into(), (k > 0).then_some(DiffAct::Earlier)));
+            buttons.push((" Later ▶ ".into(), (k + 1 < n).then_some(DiffAct::Later)));
+            buttons.push((" All uncommitted ".into(), Some(DiffAct::Live)));
+        }
+        (Scope::Turn { .. }, None) => buttons.push((" All uncommitted ".into(), Some(DiffAct::Live))),
+        (Scope::Live, _) => {
+            buttons.extend([(" Commit all ".into(), Some(DiffAct::Commit)), (" Discard file ".into(), Some(DiffAct::Discard)), (" Refresh ".into(), Some(DiffAct::Refresh))]);
+            if app.sessions.get(app.sel).and_then(|s| s.last_turn()).is_some() {
+                buttons.push((" Last turn ".into(), Some(DiffAct::LastTurn)));
+            }
+        }
+    }
+    // Close sits at the right edge, so a narrow window loses other buttons first, never the way out
+    let close = " Close ";
+    let close_x = actions.right().saturating_sub(close.len() as u16 + 1);
+    hits.push((Rect::new(close_x, actions.y, close.len() as u16, 1), Hit::DiffAct(DiffAct::Close)));
+    f.render_widget(Span::from(close).fg(pal().bar_fg).bg(pal().button_bg), Rect::new(close_x, actions.y, close.len() as u16, 1));
     let mut spans = vec![Span::raw(" ")];
     let mut x = actions.x + 1;
-    for (text, act) in [
-        (" Commit all ", DiffAct::Commit),
-        (" Discard file ", DiffAct::Discard),
-        (" Refresh ", DiffAct::Refresh),
-        (" Close ", DiffAct::Close),
-    ] {
+    for (text, act) in buttons {
         let w = text.chars().count() as u16;
-        hits.push((Rect::new(x, actions.y, w, 1), Hit::DiffAct(act)));
-        spans.extend([text.fg(pal().bar_fg).bg(pal().button_bg), " ".into()]);
+        if x + w + 1 > close_x {
+            break;
+        }
+        let fg = match act {
+            Some(act) => {
+                hits.push((Rect::new(x, actions.y, w, 1), Hit::DiffAct(act)));
+                pal().bar_fg
+            }
+            None => pal().dim,
+        };
+        spans.extend([text.fg(fg).bg(pal().button_bg), " ".into()]);
         x += w + 1;
     }
-    f.render_widget(Line::from(spans), actions);
+    f.render_widget(Line::from(spans), Rect { width: close_x.saturating_sub(actions.x), ..actions });
 
-    let [list, body] =
-        Layout::horizontal([Constraint::Length((rest.width / 3).min(40)), Constraint::Min(1)]).areas(rest);
-    let items: Vec<ListItem> =
-        d.files.iter().map(|(code, path)| ListItem::new(format!("{code} {path}"))).collect();
+    let [list, body] = Layout::horizontal([Constraint::Length((rest.width / 3).min(44)), Constraint::Min(1)]).areas(rest);
+    let width = list.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = d
+        .files
+        .iter()
+        .map(|c| {
+            let counts = match (c.added, c.removed) {
+                (Some(a), Some(r)) => format!(" +{a} −{r}"),
+                _ => String::new(),
+            };
+            let name = fit(&format!("{} {}", c.code.trim(), c.path), width.saturating_sub(counts.chars().count()));
+            ListItem::new(Line::from(vec![name.into(), counts.fg(pal().dim)]))
+        })
+        .collect();
     let mut state = ListState::default().with_selected(Some(d.sel));
-    let title = format!(" {} changed · {} ", d.files.len(), d.root.display());
-    let files = List::new(items)
-        .block(Block::new().borders(Borders::RIGHT).title(title))
-        .highlight_style(Style::new().reversed());
+    // the session is the one selected in the sidebar, so the title needn't name it
+    let title = match (&d.scope, place) {
+        (Scope::Turn { turn, .. }, Some((k, n))) => format!(" turn {} of {n} · {} ", k + 1, stat_text(turn.stat)),
+        (Scope::Turn { turn, .. }, None) => format!(" {} ", stat_text(turn.stat)),
+        (Scope::Live, _) => format!(" {} uncommitted · {} ", d.files.len(), d.root.display()),
+    };
+    let mut block = Block::new().borders(Borders::RIGHT).title(title);
+    if let Scope::Turn { turn, .. } = &d.scope
+        && turn.shared
+    {
+        block = block.title_bottom(" another session worked here too ".fg(pal().accent));
+    }
+    // the sidebar's selection, not reversed colours: those fight the dim counts (impeccable, Operate)
+    let files = List::new(items).block(block).highlight_style(Style::new().fg(pal().bar_fg).bg(pal().selected_bg));
     f.render_stateful_widget(files, list, &mut state);
     let first = list.y + 1; // below the title row
     for (k, row) in (state.offset()..d.files.len()).zip(first..list.bottom()) {
         hits.push((Rect::new(list.x, row, list.width.saturating_sub(1), 1), Hit::DiffFile(k)));
     }
 
-    let lines: Vec<Line> = d
-        .text
-        .lines()
-        .skip(d.scroll as usize)
-        .take(body.height as usize)
-        .map(|l| {
-            let color = match l.as_bytes().first() {
-                _ if l.starts_with("+++") || l.starts_with("---") => Color::Reset,
-                Some(b'+') => Color::Green,
-                Some(b'-') => Color::Red,
-                Some(b'@') => Color::Cyan,
-                _ => Color::Reset,
-            };
-            Line::styled(l.replace('\t', "    "), color)
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines), body);
+    // a gutter of line numbers, as wide as the largest: the new file's, or the old one's (dim)
+    // on a removed row
+    let digits = d.lines.iter().filter_map(|l| l.new.or(l.old)).max().unwrap_or(0).to_string().len().max(3);
+    for (row, (k, l)) in (body.y..body.bottom()).zip(d.lines.iter().enumerate().skip(d.scroll as usize)) {
+        let color = match l.text.as_bytes().first() {
+            _ if l.new.is_none() && l.old.is_none() && l.at.is_none() => pal().dim, // the file's header
+            Some(b'+') => Color::Green,
+            Some(b'-') => Color::Red,
+            Some(b'@') => Color::Cyan,
+            _ => Color::Reset,
+        };
+        let number = match (l.new, l.old) {
+            (Some(n), _) => format!("{n:>digits$} ").fg(pal().dim),
+            (None, Some(o)) => format!("{o:>digits$} ").fg(pal().dim).italic(),
+            _ => " ".repeat(digits + 1).into(),
+        };
+        let at = Rect::new(body.x, row, body.width, 1);
+        f.render_widget(Line::from(vec![number, l.text.replace('\t', "    ").fg(color)]), at);
+        if l.at.is_some() {
+            hits.push((at, Hit::DiffLine(k)));
+        }
+    }
 }
 
 fn status_bar(f: &mut Frame, app: &App, area: Rect) {
@@ -990,6 +1086,7 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Line::from(flash.as_str().black().on_green()).fg(pal().bar_fg).bg(pal().bar_bg), area);
         return;
     }
+    let review_keys: String;
     let keys = match &app.drag {
         _ if app.select => " selecting text: drag to select · ⌘C copies · C-a v gives the mouse back to chud ",
         Some(Drag { from: Hit::Session(_), moved: true, .. }) if app.drop.is_some() => {
@@ -999,7 +1096,11 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
             " drop onto a pane to open it there, or onto a session or group to move it "
         }
         Some(Drag { from: Hit::Edge, .. }) => " drag to resize the sidebar ",
-        _ if app.diff.is_some() => " diff: j/k file · J/K scroll · c commit all · r discard file · R refresh · Esc close ",
+        _ if app.diff.is_some() => {
+            let ed = app.editor.as_ref().or(app.diff.as_ref().and_then(|d| d.editors.first())).map_or("your editor", |e| e.name.as_str());
+            review_keys = format!(" click a line to open it in {ed} · Enter opens the first change · j/k file · [ ] turns · a all uncommitted · Esc close ");
+            review_keys.as_str()
+        }
         _ if app.dash => " summary: click a card to open that session · scroll for more · Esc close ",
         _ if app.prefix => " n new · / find · | split · - stack · o next pane · w close pane · r rename · g group · f zoom · y copy · s dashboard · d diff · x kill · ? help ",
         _ => " C-a ? help · click, drag and scroll with the mouse ",
@@ -1069,7 +1170,7 @@ const HELP: &[(&str, &str)] = &[
     ("right-click", "a session: open it beside or below the current pane, or close its pane"),
     ("C-a o", "move to the next pane"),
     ("C-a w", "close this pane (the session keeps running)"),
-    ("C-a d", "diff review (c commit, r discard, R refresh)"),
+    ("C-a d", "review the last turn's changes (Enter opens your editor at the line, [ ] turns, a all uncommitted, c commit, r discard)"),
     ("C-a s", "summary dashboard"),
     ("C-a x", "kill session"),
     ("C-a a", "about chud: its version, and a check for a newer one"),

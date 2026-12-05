@@ -26,3 +26,4 @@ jobs:
       - run: cargo build --release -p chud
       - run: python3 tools/restore.py
       - run: python3 tools/shell.py
+      - run: python3 tools/review.py

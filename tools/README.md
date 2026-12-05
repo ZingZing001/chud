@@ -14,6 +14,9 @@ Build first (`cargo build --release`); every script takes another binary to comp
 - `python3 tools/shell.py` — shell integration with a real zsh: the header shows the folder,
   the branch and a failure; a restart reopens the shell where it moved to; a long command's end
   is a notification when you are elsewhere, and an agent run inside the shell is not.
+- `python3 tools/review.py` — the turn review with a stand-in agent that commits part of its work:
+  the header, sidebar and notification say what the turn changed, the review lists the committed
+  file, and Enter or a click on a changed row opens the editor at that line.
 - `python3 tools/load.py [chud] [seconds]` — chud's CPU with twelve sessions printing hard.
   Run it on the build before and after a change to the drawing or the event loop.
 - `python3 tools/shot.py out.png [--light] [--size 110x42] [actions]` — a PNG of what chud draws,
