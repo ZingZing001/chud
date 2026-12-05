@@ -739,7 +739,13 @@ impl Session {
     /// The agent started working: the repository as it is now is what this turn is measured
     /// from. Taken in the background within milliseconds, long before a model's first edit.
     pub fn turn_started(&mut self) {
-        let Some(root) = self.repo.clone().filter(|_| self.turn.is_none()) else { return };
+        if self.turn.is_some() {
+            return;
+        }
+        // measured where the agent itself is: `cd repo && claude` starts it in a folder the shell
+        // never reported (that comes at the next prompt), and an agent may move on its own
+        let agent_dir = self.foreground_pid().or(self.fg_pid).and_then(proc_cwd);
+        let Some(root) = agent_dir.and_then(|d| crate::git::find_root(&d)).or_else(|| self.repo.clone()) else { return };
         self.turns_begun += 1;
         self.turn = Some((self.turns_begun, root.clone()));
         self.turn_shared = false;

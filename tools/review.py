@@ -128,12 +128,14 @@ open(f"{home2.dir}/turns", "w").write("1")  # straight to the later turns' edits
 open(f"{home2.dir}/agent.c", "w").write('#include <stdlib.h>\nint main(void) { return system("exec python3 %s/agent.py"); }\n' % home2.dir)
 subprocess.run(["cc", "-w", "-o", f"{home2.bin}/claude", f"{home2.dir}/agent.c"], check=True)
 open(f"{home2.dir}/.config/chud/config.json", "w").write(json.dumps(cfg))
+# the shell starts outside any repository, and the agent is started in one on the same line,
+# so the shell never gets to report the folder it moved to before the agent is working
 home2.state({"side": 34, "groups": [{"id": 0, "name": "all", "collapsed": False}],
-             "sessions": [{"argv": ["zsh"], "cwd": proj, "group": 0, "sid": "", "worked": 0, "resume": None}], "layout": 0})
+             "sessions": [{"argv": ["zsh"], "cwd": home2.dir, "group": 0, "sid": "", "worked": 0, "resume": None}], "layout": 0})
 out = bytearray()
 c = Chud(binary, home2, cols=150, rows=40, feed=out.extend)
 c.pump(3)
-c.type("claude\r", 2.5)
+c.type("cd proj && claude\r", 2.5)
 mark = len(out)
 c.type("\r", 4)
 check("in a shell: the turn is counted", "+1 −0 · 1 file" in text(mark), text(mark)[-400:])
